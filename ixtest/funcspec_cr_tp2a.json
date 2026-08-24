@@ -1,6 +1,21 @@
 {
   "image": "localhost/vllm/vllm-openai:v0.20.0-cu129",
-  "commands": ["Qwen/Qwen3.5-2B","--served-model-name","tp2-a","--trust-remote-code","--max-model-len","50000","--gpu-memory-utilization","0.80","--tensor-parallel-size","2","--disable-custom-all-reduce","--max-num-seqs","8","--enable-sleep-mode"],
+  "commands": [
+    "Qwen/Qwen3.8-27B-FP8",
+    "--served-model-name",
+    "tp2-a",
+    "--trust-remote-code",
+    "--max-model-len",
+    "50000",
+    "--gpu-memory-utilization",
+    "0.88",
+    "--tensor-parallel-size",
+    "2",
+    "--disable-custom-all-reduce",
+    "--max-num-seqs",
+    "8",
+    "--enable-sleep-mode"
+  ],
   "envs": [],
   "mounts": [],
   "endpoint": {
@@ -36,6 +51,12 @@
     "prompt": "Hello",
     "body": {}
   },
-  "policy": {"Obj": {"min_replica": 1, "max_replica": 1, "standby_per_node": 1}},
+  "policy": {
+    "Obj": {
+      "min_replica": 1,
+      "max_replica": 1,
+      "standby_per_node": 1
+    }
+  },
   "mountfiles": []
 }

@@ -74,6 +74,7 @@ impl CreatePodType {
 pub enum Runtime {
     InferX,
     Nvidia,
+    CrContainer,
 }
 
 impl Default for Runtime {
@@ -84,6 +85,22 @@ impl Default for Runtime {
 
 fn default_runtime() -> Runtime {
     Runtime::InferX
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Copy)]
+pub enum RuntimeType {
+    IxRuntime,
+    CrRuntime,
+}
+
+impl Default for RuntimeType {
+    fn default() -> Self {
+        return Self::IxRuntime;
+    }
+}
+
+fn default_runtime_type() -> RuntimeType {
+    RuntimeType::IxRuntime
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]

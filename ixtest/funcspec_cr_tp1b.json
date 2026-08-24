@@ -1,5 +1,5 @@
 {
-  "image": "localhost/vllm/vllm-openai:v0.20.0-cu129",
+  "image": "localhost/inferx/vllm-openai:v0.20.2-cu129",
   "commands": ["Qwen/Qwen3.5-2B","--served-model-name","tp1-b","--trust-remote-code","--max-model-len","50000","--gpu-memory-utilization","0.80","--tensor-parallel-size","1","--disable-custom-all-reduce","--max-num-seqs","8","--enable-sleep-mode"],
   "envs": [],
   "mounts": [],

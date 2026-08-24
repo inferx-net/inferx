@@ -4,6 +4,8 @@ use crate::resource::NodeResources;
 
 use crate::data_obj::*;
 
+use super::pod_mgr::Runtime;
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NAState {
     NodeProxyAvailable,
@@ -31,6 +33,13 @@ pub struct NodeSpec {
     pub blobStoreEnable: bool,
     pub CUDA_VISIBLE_DEVICES: String,
     pub state: NAState,
+
+    #[serde(default = "default_runtime")]
+    pub runtime: Runtime,
+}
+
+fn default_runtime() -> Runtime {
+    Runtime::InferX
 }
 
 pub type Node = DataObject<NodeSpec>;

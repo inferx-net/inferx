@@ -24,6 +24,7 @@ use crate::resource::*;
 
 use super::funcpolicy_mgr::FuncPolicy;
 use super::funcpolicy_mgr::FuncPolicySpec;
+use super::pod_mgr::RuntimeType;
 
 pub const FUNCPOD_TYPE: &str = "funcpod_type.inferx.io";
 pub const FUNCPOD_FUNCNAME: &str = "func_name.inferx.io";
@@ -285,6 +286,13 @@ pub struct FuncSpec {
 
     #[serde(default)]
     pub mountfiles: Vec<MountFile>,
+
+    #[serde(rename = "runtime", default = "default_runtime_type")]
+    pub runtime: RuntimeType,
+}
+
+fn default_runtime_type() -> RuntimeType {
+    RuntimeType::IxRuntime
 }
 
 fn PromptDefault() -> String {
@@ -366,6 +374,7 @@ impl Default for FuncSpec {
             policy: Default::default(),
             catalogSource: None,
             mountfiles: Default::default(),
+            runtime: RuntimeType::IxRuntime,
         };
     }
 }

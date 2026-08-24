@@ -30,10 +30,6 @@ service NodeAgentService {
   rpc ResumePod(ResumePodReq) returns (ResumePodResp) {}
   rpc ReadPodLog(ReadPodLogReq) returns (ReadPodLogResp) {}
   rpc RemoveSnapshot(RemoveSnapshotReq) returns (RemoveSnapshotResp) {}
-  rpc CrSwapout(CrSwapoutReq) returns (CrSwapoutResp) {}
-  rpc CrSwapin(CrSwapinReq) returns (CrSwapinResp) {}
-  rpc CrRestore(CrRestoreReq) returns (CrRestoreResp) {}
-  rpc CrStop(CrStopReq) returns (CrStopResp) {}
 }
 
 service IxProxyService {
