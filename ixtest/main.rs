@@ -13,10 +13,14 @@ fn usage() {
     eprintln!("  ixtest <na_addr> create_func_pod [tenant] [namespace] [funcname] [id] [fprevision] [create_type] [funcspec_json] [gpu_map]");
     eprintln!("  ixtest <na_addr> list_pods [tenant] [namespace]");
     eprintln!("  ixtest <na_addr> get_pod [tenant] [namespace] [name]");
+    eprintln!("  ixtest <na_addr> list_snapshot [tenant] [namespace]");
+    eprintln!("  ixtest <na_addr> get_snapshot [tenant] [namespace] [name]");
     eprintln!("  ixtest <na_addr> read_pod_log [tenant] [namespace] [funcname] [fprevision] [id]");
     eprintln!("  ixtest <na_addr> remove_snapshot [funckey]");
     eprintln!("  ixtest <na_addr> resume_pod [tenant] [namespace] [funcname] [fprevision] [id] [alloc_resources]");
     eprintln!("  ixtest <na_addr> terminate_pod [tenant] [namespace] [funcname] [fprevision] [id]");
+    eprintln!("  ixtest <na_addr> swapout_pod [tenant] [namespace] [funcname] [fprevision] [id]");
+    eprintln!("  ixtest <na_addr> watch [obj_type] [tenant] [namespace] [duration_secs]");
     eprintln!();
     eprintln!("  gpu_map: comma-separated vgpu->pgpu mapping, e.g. '1,0' to swap GPUs; empty for no migration");
     eprintln!("  create_func_pod [id]: use 'rand' (or empty) to auto-generate a random pod id");
@@ -293,6 +297,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Pod not found");
             }
         }
+        "list_snapshot" => {
+            let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("");
+
+            let host = extract_host(na_addr);
+            let state_svc_addr = format!("http://{}:{}", host, STATE_SVC_PORT);
+
+            let mut client = ixmeta::ix_meta_service_client::IxMetaServiceClient::connect(state_svc_addr.clone())
+                .await?;
+
+            let request = tonic::Request::new(ixmeta::ListRequestMessage {
+                obj_type: "pod".to_string(),
+                tenant: tenant.to_string(),
+                namespace: namespace.to_string(),
+                revision: 0,
+                label_selector: String::new(),
+                field_selector: String::new(),
+            });
+
+            println!("Listing snapshots from StateSvc at {} ...", state_svc_addr);
+            let response = client.list(request).await?;
+            let resp = response.into_inner();
+
+            if !resp.error.is_empty() {
+                println!("Error: {}", resp.error);
+            } else {
+                let mut found = 0;
+                for obj in &resp.objs {
+                    let data: serde_json::Value = serde_json::from_str(&obj.data).unwrap_or(serde_json::json!({"raw": obj.data}));
+                    let create_type = data.get("spec")
+                        .and_then(|s| s.get("create_type"))
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("?");
+                    if create_type != "Snapshot" {
+                        continue;
+                    }
+                    let state = data.get("status")
+                        .and_then(|s| s.get("state"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("?");
+                    let funcname = data.get("spec")
+                        .and_then(|s| s.get("funcname"))
+                        .and_then(|f| f.as_str())
+                        .unwrap_or("?");
+                    let fprevision = data.get("spec")
+                        .and_then(|s| s.get("fprevision"))
+                        .and_then(|f| f.as_i64())
+                        .unwrap_or(0);
+                    let id = data.get("spec")
+                        .and_then(|s| s.get("id"))
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("?");
+                    println!("  {}/{}/{}  state={}  funcname={}  fprevision={}  id={}", obj.tenant, obj.namespace, obj.name, state, funcname, fprevision, id);
+                    found += 1;
+                }
+                if found == 0 {
+                    println!("  (no snapshot pods)");
+                }
+            }
+        }
+        "get_snapshot" => {
+            let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("public");
+            let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("default");
+            let name = args.get(5).map(|s| s.as_str()).unwrap_or("");
+
+            if name.is_empty() {
+                eprintln!("get_snapshot requires a pod name");
+                std::process::exit(1);
+            }
+
+            let host = extract_host(na_addr);
+            let state_svc_addr = format!("http://{}:{}", host, STATE_SVC_PORT);
+
+            let mut client = ixmeta::ix_meta_service_client::IxMetaServiceClient::connect(state_svc_addr.clone())
+                .await?;
+
+            let request = tonic::Request::new(ixmeta::GetRequestMessage {
+                obj_type: "pod".to_string(),
+                tenant: tenant.to_string(),
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                revision: 0,
+            });
+
+            println!("Getting snapshot {}/{}/{} from StateSvc at {} ...", tenant, namespace, name, state_svc_addr);
+            let response = client.get(request).await?;
+            let resp = response.into_inner();
+
+            if !resp.error.is_empty() {
+                println!("Error: {}", resp.error);
+            } else if let Some(obj) = resp.obj {
+                let data: serde_json::Value = serde_json::from_str(&obj.data).unwrap_or(serde_json::json!({"raw": obj.data}));
+                let create_type = data.get("spec")
+                    .and_then(|s| s.get("create_type"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("?");
+                if create_type != "Snapshot" {
+                    println!("Not a snapshot pod (create_type={})", create_type);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&data).unwrap_or(obj.data));
+                }
+            } else {
+                println!("Pod not found");
+            }
+        }
         "read_pod_log" => {
             let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("public");
             let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("default");
@@ -426,6 +535,173 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Error: {}", resp.error);
             } else {
                 println!("Success");
+            }
+        }
+        "swapout_pod" => {
+            let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("public");
+            let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("default");
+            let funcname = args.get(5).map(|s| s.as_str()).unwrap_or("");
+            let fprevision: i64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let id = args.get(7).map(|s| s.as_str()).unwrap_or("1");
+
+            if funcname.is_empty() {
+                eprintln!("swapout_pod requires a funcname");
+                std::process::exit(1);
+            }
+
+            let mut client =
+                na::node_agent_service_client::NodeAgentServiceClient::connect(na_addr.to_string())
+                    .await?;
+
+            let request = tonic::Request::new(na::CrSwapoutReq {
+                tenant: tenant.to_string(),
+                namespace: namespace.to_string(),
+                funcname: funcname.to_string(),
+                fprevision,
+                id: id.to_string(),
+            });
+
+            println!("Swapping out pod {}/{}/{}/{}/{} ...", tenant, namespace, funcname, fprevision, id);
+            let response = client.swapout_pod(request).await?;
+            let resp = response.into_inner();
+
+            if !resp.error.is_empty() {
+                println!("Error: {}", resp.error);
+            } else {
+                println!("Success");
+            }
+        }
+        "watch" => {
+            let obj_type = args.get(3).map(|s| s.as_str()).unwrap_or("pod");
+            let tenant = args.get(4).map(|s| s.as_str()).unwrap_or("public");
+            let namespace = args.get(5).map(|s| s.as_str()).unwrap_or("default");
+            let duration_secs: u64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+            // snapshots live in the "pod" store (create_type=="Snapshot", id=="0");
+            // map obj_type="snapshot" to the "pod" store and filter below.
+            let is_snapshot = obj_type == "snapshot";
+            let store_type = if is_snapshot { "pod" } else { obj_type };
+
+            let host = extract_host(na_addr);
+            let state_svc_addr = format!("http://{}:{}", host, STATE_SVC_PORT);
+
+            let deadline = if duration_secs > 0 {
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(duration_secs))
+            } else {
+                None
+            };
+
+            println!(
+                "Watching {}/{} obj_type={} from StateSvc at {} (Ctrl-C to stop) ...",
+                tenant, namespace, obj_type, state_svc_addr
+            );
+
+            // Reconnect loop: survive StateSvc (na) restarts and transient stream drops.
+            'reconnect: loop {
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        println!("Watch timeout ({}s) reached", duration_secs);
+                        break;
+                    }
+                }
+
+                let mut client = match ixmeta::ix_meta_service_client::IxMetaServiceClient::connect(state_svc_addr.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[watch] connect failed: {}; retrying in 2s ...", e);
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+
+                let request = tonic::Request::new(ixmeta::WatchRequestMessage {
+                    obj_type: store_type.to_string(),
+                    tenant: tenant.to_string(),
+                    namespace: namespace.to_string(),
+                    revision: 0,
+                    label_selector: String::new(),
+                    field_selector: String::new(),
+                });
+
+                let mut stream = match client.watch(request).await {
+                    Ok(s) => s.into_inner(),
+                    Err(e) => {
+                        eprintln!("[watch] watch failed: {}; retrying in 2s ...", e);
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+
+                loop {
+                    if let Some(dl) = deadline {
+                        if std::time::Instant::now() >= dl {
+                            println!("Watch timeout ({}s) reached", duration_secs);
+                            break 'reconnect;
+                        }
+                    }
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream.message(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(ev))) => {
+                            let et = match ev.event_type {
+                                1 => "ADDED",
+                                2 => "MODIFIED",
+                                3 => "DELETED",
+                                4 => "INIT_DONE",
+                                n => {
+                                    println!("  event_type={} (unknown)", n);
+                                    continue;
+                                }
+                            };
+                            if let Some(obj) = ev.obj {
+                                let data: serde_json::Value =
+                                    serde_json::from_str(&obj.data).unwrap_or(serde_json::json!({"raw": obj.data}));
+                                if is_snapshot {
+                                    let create_type = data.get("spec")
+                                        .and_then(|s| s.get("create_type"))
+                                        .and_then(|c| c.as_str())
+                                        .unwrap_or("");
+                                    if create_type != "Snapshot" {
+                                        continue;
+                                    }
+                                }
+                                let state = data.get("status")
+                                    .and_then(|s| s.get("state"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("?");
+                                let funcname = data.get("spec")
+                                    .and_then(|s| s.get("funcname"))
+                                    .and_then(|f| f.as_str())
+                                    .unwrap_or("?");
+                                let id = data.get("spec")
+                                    .and_then(|s| s.get("id"))
+                                    .and_then(|i| i.as_str())
+                                    .unwrap_or("?");
+                                println!(
+                                    "{} {}/{}/{}  name={}  state={}  funcname={}  id={}  rev={}",
+                                    et, obj.tenant, obj.namespace, obj.kind, obj.name, state, funcname, id, obj.revision
+                                );
+                            } else {
+                                println!("{} (no obj)", et);
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            println!("[watch] stream closed; reconnecting ...");
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!("[watch] stream error: {}; reconnecting ...", e);
+                            break;
+                        }
+                        Err(_elapsed) => {
+                            // 5s idle timeout: keep waiting (stream stays open).
+                            continue;
+                        }
+                    }
+                }
             }
         }
         _ => {
