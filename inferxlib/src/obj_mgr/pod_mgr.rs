@@ -315,8 +315,6 @@ pub enum PodState {
     // Loading timeout, need rerun
     LoadingTimeout,
 
-    // CR container: GPU context saved, process sleeping, GPU memory freed
-    CrSwappedOut,
     // CR container: checkpointed and stopped, container removed
     CrCheckpointed,
     Swapouting,
