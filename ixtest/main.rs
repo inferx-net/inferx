@@ -17,7 +17,7 @@ fn usage() {
     eprintln!("  ixtest <na_addr> get_snapshot [tenant] [namespace] [name]");
     eprintln!("  ixtest <na_addr> read_pod_log [tenant] [namespace] [funcname] [fprevision] [id]");
     eprintln!("  ixtest <na_addr> remove_snapshot [funckey]");
-    eprintln!("  ixtest <na_addr> resume_pod [tenant] [namespace] [funcname] [fprevision] [id] [alloc_resources]");
+    eprintln!("  ixtest <na_addr> resume_pod [tenant] [namespace] [funcname] [fprevision] [id] [alloc_resources] [terminate_pods: 'funcname/id,funcname/id' or full pod refs]");
     eprintln!("  ixtest <na_addr> terminate_pod [tenant] [namespace] [funcname] [fprevision] [id]");
     eprintln!("  ixtest <na_addr> swapout_pod [tenant] [namespace] [funcname] [fprevision] [id]");
     eprintln!("  ixtest <na_addr> watch [obj_type] [tenant] [namespace] [duration_secs]");
@@ -468,6 +468,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let fprevision: i64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1);
             let id = args.get(7).map(|s| s.as_str()).unwrap_or("1");
             let alloc_resources = args.get(8).map(|s| s.as_str()).unwrap_or("");
+            let terminate_pods_arg = args.get(9).map(|s| s.as_str()).unwrap_or("");
 
             if funcname.is_empty() {
                 eprintln!("resume_pod requires a funcname");
@@ -477,6 +478,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("resume_pod requires an alloc_resources JSON string");
                 std::process::exit(1);
             }
+
+            // terminate_pods: comma-separated pod refs, each "<funcname>/<id>" (uses
+            // the resume pod's tenant/namespace/fprevision) or a full
+            // "<tenant>/<namespace>/<funcname>/<fprevision>/<id>".
+            let terminate_pods: Vec<na::TerminatePodReq> = if terminate_pods_arg.is_empty() {
+                Vec::new()
+            } else {
+                terminate_pods_arg
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|ref_str| {
+                        let parts: Vec<&str> = ref_str.trim().split('/').collect();
+                        if parts.len() >= 5 {
+                            na::TerminatePodReq {
+                                tenant: parts[0].to_string(),
+                                namespace: parts[1].to_string(),
+                                funcname: parts[2].to_string(),
+                                fprevision: parts[3].parse().unwrap_or(fprevision),
+                                id: parts[4].to_string(),
+                            }
+                        } else if parts.len() >= 2 {
+                            na::TerminatePodReq {
+                                tenant: tenant.to_string(),
+                                namespace: namespace.to_string(),
+                                funcname: parts[0].to_string(),
+                                fprevision,
+                                id: parts[1].to_string(),
+                            }
+                        } else {
+                            na::TerminatePodReq {
+                                tenant: tenant.to_string(),
+                                namespace: namespace.to_string(),
+                                funcname: funcname.to_string(),
+                                fprevision,
+                                id: parts[0].to_string(),
+                            }
+                        }
+                    })
+                    .collect()
+            };
 
             let mut client =
                 na::node_agent_service_client::NodeAgentServiceClient::connect(na_addr.to_string())
@@ -489,7 +530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fprevision,
                 id: id.to_string(),
                 alloc_resources: alloc_resources.to_string(),
-                terminate_pods: Vec::new(),
+                terminate_pods,
             });
 
             println!("Resuming pod {}/{}/{}/{}/{} ...", tenant, namespace, funcname, fprevision, id);
