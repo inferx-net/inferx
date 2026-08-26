@@ -50,7 +50,6 @@ pub enum CreatePodType {
     Normal,
     Snapshot,
     Restore,
-    CRContainer,
 }
 
 impl Default for CreatePodType {
@@ -65,7 +64,6 @@ impl CreatePodType {
             Self::Normal => "Normal".to_owned(),
             Self::Snapshot => "Snapshot".to_owned(),
             Self::Restore => "Restore".to_owned(),
-            Self::CRContainer => "CRContainer".to_owned(),
         }
     }
 }
@@ -321,6 +319,7 @@ pub enum PodState {
     CrSwappedOut,
     // CR container: checkpointed and stopped, container removed
     CrCheckpointed,
+    Swapouting,
 }
 
 impl Default for PodState {

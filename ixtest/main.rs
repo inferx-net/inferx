@@ -70,7 +70,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let create_type = match create_type_str.to_lowercase().as_str() {
                 "snapshot" => na::CreatePodType::Snapshot,
                 "restore" => na::CreatePodType::Restore,
-                "crcontainer" => na::CreatePodType::CrContainer,
                 _ => na::CreatePodType::Normal,
             };
 

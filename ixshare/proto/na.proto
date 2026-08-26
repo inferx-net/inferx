@@ -247,7 +247,6 @@ enum CreatePodType {
   Normal = 0;
   Snapshot = 2;
   Restore = 3;
-  CRContainer = 4;
 }
 
 message CreateFuncPodReq {

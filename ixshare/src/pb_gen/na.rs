@@ -890,7 +890,6 @@ pub enum CreatePodType {
     Normal = 0,
     Snapshot = 2,
     Restore = 3,
-    CrContainer = 4,
 }
 impl CreatePodType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -902,7 +901,6 @@ impl CreatePodType {
             CreatePodType::Normal => "Normal",
             CreatePodType::Snapshot => "Snapshot",
             CreatePodType::Restore => "Restore",
-            CreatePodType::CrContainer => "CRContainer",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -911,7 +909,6 @@ impl CreatePodType {
             "Normal" => Some(Self::Normal),
             "Snapshot" => Some(Self::Snapshot),
             "Restore" => Some(Self::Restore),
-            "CRContainer" => Some(Self::CrContainer),
             _ => None,
         }
     }
