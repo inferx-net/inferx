@@ -11,7 +11,7 @@ use ixshare::ixmeta;
 fn usage() {
     eprintln!("Usage:");
     eprintln!("  ixtest <na_addr> create_func_pod <snapshot_key> snapshot <funcspec_json> <gpu_map>  # e.g. public/default/mi-e2e-a/1/0 snapshot ./spec.json 0");
-    eprintln!("  ixtest <na_addr> restore_pod <snapshot_key> [id: number or 'rand' (default)]  # key from list_snapshot; parks at Standby, no GPU");
+    eprintln!("  ixtest <na_addr> restore_pod <snapshot_key> [id: number or 'rand' (default)] [terminate_pods: 'funcname/id,...' swaps out crruntime instances first]  # parks at Standby, no GPU");
     eprintln!("  ixtest <na_addr> list_pod [tenant] [namespace]");
     eprintln!("  ixtest <na_addr> get_pod [tenant] [namespace] [name]");
     eprintln!("  ixtest <na_addr> list_snapshot [tenant] [namespace]");
@@ -347,6 +347,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "MaxContextPerGPU": 1
             });
 
+            // optional 6th arg: terminate_pods 'funcname/id,...' (or full podkeys)
+            // — crruntime instances are swapped out before the restore proceeds
+            let terminate_pods_arg = args.get(5).map(|s| s.as_str()).unwrap_or("");
+            let terminate_pods: Vec<na::TerminatePodReq> = if terminate_pods_arg.is_empty() {
+                Vec::new()
+            } else {
+                terminate_pods_arg
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|ref_str| {
+                        let parts: Vec<&str> = ref_str.trim().split('/').collect();
+                        if parts.len() >= 5 {
+                            na::TerminatePodReq {
+                                tenant: parts[0].to_string(),
+                                namespace: parts[1].to_string(),
+                                funcname: parts[2].to_string(),
+                                fprevision: parts[3].parse().unwrap_or(fprevision),
+                                id: parts[4].to_string(),
+                            }
+                        } else {
+                            na::TerminatePodReq {
+                                tenant: tenant.to_string(),
+                                namespace: namespace.to_string(),
+                                funcname: parts[0].to_string(),
+                                fprevision,
+                                id: parts[1].to_string(),
+                            }
+                        }
+                    })
+                    .collect()
+            };
+
             let mut client =
                 na::node_agent_service_client::NodeAgentServiceClient::connect(na_addr.to_string())
                     .await?;
@@ -362,7 +394,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 funcspec: funcspec_str,
                 alloc_resources: alloc_resources.to_string(),
                 resource_quota: alloc_resources.to_string(),
-                terminate_pods: Vec::new(),
+                terminate_pods,
             });
 
             println!("Restoring snapshot {}/{} as pod id {} ...", funcname, fprevision, id);
@@ -541,7 +573,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     // Snapshot records are registrations, not pods; gpus=N is
-                    // the funcspec GPU count needed to restore.
+                    // the funcspec GPU count needed to restore. state=Standby
+                    // means the shared checkpoint is built; Loading/Snapshoting
+                    // means the build is still running.
+                    let state = data.get("status")
+                        .and_then(|s| s.get("state"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("?");
                     let gpus = data.get("spec")
                         .and_then(|s| s.get("funcspec"))
                         .and_then(|f| f.get("resources"))
@@ -549,8 +587,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .and_then(|g| g.get("Count"))
                         .and_then(|c| c.as_u64());
                     match gpus {
-                        Some(n) => println!("  {}  gpus={}", obj.name, n),
-                        None => println!("  {}", obj.name),
+                        Some(n) => println!("  {}  gpus={}  state={}", obj.name, n, state),
+                        None => println!("  {}  state={}", obj.name, state),
                     }
                     found += 1;
                 }
