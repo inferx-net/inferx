@@ -401,19 +401,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !resp.error.is_empty() {
                 println!("Error: {}", resp.error);
             } else {
-                // Snapshot registration records (create_type=Snapshot) are
-                // checkpoint metadata, not pods; list them via list_snapshot.
+                // Parked templates (create_type=Snapshot) are checkpoint
+                // metadata, not pods (list_snapshot); during a build keep
+                // them visible.
                 let pods: Vec<_> = resp
                     .objs
                     .iter()
                     .filter(|obj| {
                         let data: serde_json::Value = serde_json::from_str(&obj.data)
                             .unwrap_or(serde_json::json!({"raw": obj.data}));
-                        data.get("spec")
+                        let ct = data
+                            .get("spec")
                             .and_then(|s| s.get("create_type"))
                             .and_then(|c| c.as_str())
-                            .unwrap_or("")
-                            != "Snapshot"
+                            .unwrap_or("");
+                        if ct != "Snapshot" {
+                            return true;
+                        }
+                        let state = data
+                            .get("status")
+                            .and_then(|s| s.get("state"))
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("");
+                        matches!(state, "PullingImage" | "Creating" | "Loading" | "Snapshoting")
                     })
                     .collect();
                 println!("Found {} pod(s):", pods.len());

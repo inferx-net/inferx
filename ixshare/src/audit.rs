@@ -741,7 +741,9 @@ impl SqlAudit {
         };
 
         let query ="insert into PodFailLog (tenant, namespace, fpname, fprevision, id, nodename, state, log, exit_info, createtime) values \
-        ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())";
+        ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW()) \
+        on conflict (tenant, namespace, fpname, fprevision, id) do update set \
+        nodename = $6, state = $7, log = $8, exit_info = $9, createtime = NOW()";
         let _result = sqlx::query(query)
             .bind(tenant)
             .bind(namespace)
