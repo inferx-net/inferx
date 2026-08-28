@@ -1,0 +1,88 @@
+{
+  "image": "localhost/inferx/vllm-openai:v0.20.0-cu129",
+  "commands": [
+    "Qwen/Qwen3.5-2B",
+    "--served-model-name",
+    "tp1-mi-c",
+    "--trust-remote-code",
+    "--max-model-len",
+    "50000",
+    "--gpu-memory-utilization",
+    "0.80",
+    "--tensor-parallel-size",
+    "1",
+    "--disable-custom-all-reduce",
+    "--max-num-seqs",
+    "8",
+    "--enable-sleep-mode",
+    "--port",
+    "9010"
+  ],
+  "envs": [
+    [
+      "HF_HUB_OFFLINE",
+      "1"
+    ],
+    [
+      "VLLM_SERVER_DEV_MODE",
+      "1"
+    ],
+    [
+      "NVPROXY_BASE_DIR",
+      "/opt/inferx/podman/"
+    ],
+    [
+      "NVPROXY_CUMEM_DIR",
+      "/checkpoint/cumem"
+    ],
+    [
+      "NVPROXY_LOG_LEVEL",
+      "info"
+    ]
+  ],
+  "mounts": [],
+  "endpoint": {
+    "port": 9010,
+    "probe": "/v1/models",
+    "schema": "Http",
+    "probeTimeout": 1000,
+    "probetype": "HealthCheck"
+  },
+  "version": 1,
+  "model_type": "Public",
+  "entrypoint": [],
+  "resources": {
+    "CPU": 4000,
+    "Mem": 32768,
+    "ReadyMem": 0,
+    "CacheMem": 0,
+    "GPU": {
+      "Type": "NVIDIA RTX A6000",
+      "Count": 1,
+      "vRam": 49152,
+      "contextCount": 1
+    }
+  },
+  "standby": {
+    "gpu": "File",
+    "pageable": "File",
+    "pinned": "File"
+  },
+  "sample_query": {
+    "apiType": "text2text",
+    "path": "/v1/chat/completions",
+    "prompt": "Hello",
+    "body": {
+      "model": "tp1-mi-c"
+    }
+  },
+  "runtime": "CrRuntime",
+  "policy": {
+    "Obj": {
+      "min_replica": 1,
+      "max_replica": 1,
+      "standby_per_node": 0
+    }
+  },
+  "mountfiles": []
+}

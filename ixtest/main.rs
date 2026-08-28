@@ -10,14 +10,15 @@ use ixshare::ixmeta;
 
 fn usage() {
     eprintln!("Usage:");
-    eprintln!("  ixtest <na_addr> create_func_pod [tenant] [namespace] [funcname] [id] [fprevision] [create_type] [funcspec_json] [gpu_map]");
-    eprintln!("  ixtest <na_addr> list_pods [tenant] [namespace]");
+    eprintln!("  ixtest <na_addr> create_func_pod <snapshot_key> snapshot <funcspec_json> <gpu_map>  # e.g. public/default/mi-e2e-a/1/0 snapshot ./spec.json 0");
+    eprintln!("  ixtest <na_addr> restore_pod <snapshot_key> [id: number or 'rand' (default)]  # key from list_snapshot; parks at Standby, no GPU");
+    eprintln!("  ixtest <na_addr> list_pod [tenant] [namespace]");
     eprintln!("  ixtest <na_addr> get_pod [tenant] [namespace] [name]");
     eprintln!("  ixtest <na_addr> list_snapshot [tenant] [namespace]");
     eprintln!("  ixtest <na_addr> get_snapshot [tenant] [namespace] [name]");
-    eprintln!("  ixtest <na_addr> read_pod_log [tenant] [namespace] [funcname] [fprevision] [id]");
+    eprintln!("  ixtest <na_addr> read_pod_log <podkey>  # e.g. public/default/mi-e2e-a/1/6001");
     eprintln!("  ixtest <na_addr> remove_snapshot [funckey]");
-    eprintln!("  ixtest <na_addr> resume_pod [podkey] [alloc_resources] [terminate_pods: 'funcname/id,funcname/id' or full pod refs]");
+    eprintln!("  ixtest <na_addr> resume_pod [podkey] [gpus: '0' or '0,1' (default 0), or full alloc JSON] [terminate_pods: 'funcname/id,funcname/id' or full pod refs]");
     eprintln!("  ixtest <na_addr> terminate_pod [tenant] [namespace] [funcname] [fprevision] [id]");
     eprintln!("  ixtest <na_addr> swapout_pod [podkey]");
     eprintln!("  ixtest <na_addr> watch [obj_type] [tenant] [namespace] [duration_secs]");
@@ -25,7 +26,6 @@ fn usage() {
     eprintln!("  podkey: <tenant>/<namespace>/<funcname>/<fprevision>/<id>");
     eprintln!();
     eprintln!("  gpu_map: comma-separated vgpu->pgpu mapping, e.g. '1,0' to swap GPUs; empty for no migration");
-    eprintln!("  create_func_pod [id]: use 'rand' (or empty) to auto-generate a random pod id");
 }
 
 fn extract_host(addr: &str) -> String {
@@ -95,24 +95,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "create_func_pod" => {
-            let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("public");
-            let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("default");
-            let funcname = args.get(5).map(|s| s.as_str()).unwrap_or("test-func");
-            let id_arg = args.get(6).map(|s| s.as_str()).unwrap_or("1");
-            let id = if id_arg == "rand" || id_arg.is_empty() {
-                let n: u64 = rand::random();
-                format!("{}", n % 1000000)
-            } else {
-                id_arg.to_string()
-            };
-            let fprevision: i64 = args.get(7).map(|s| s.parse().unwrap_or(1)).unwrap_or(1);
-            let create_type_str = args.get(8).map(|s| s.as_str()).unwrap_or("normal");
-            let funcspec_path = args.get(9).map(|s| s.as_str());
-            let cli_gpu_map = args.get(10).map(|s| s.as_str());
+            // create_func_pod <snapshot_key> snapshot <funcspec_json> <gpu_map>
+            let key = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let mut it = key.split('/');
+            let tenant = it.next().unwrap_or("public").to_string();
+            let namespace = it.next().unwrap_or("default").to_string();
+            let funcname = it.next().unwrap_or("").to_string();
+            let fprevision: i64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let id = it.next().unwrap_or("0").to_string();
+            let create_type_str = args.get(4).map(|s| s.as_str()).unwrap_or("snapshot");
+            let funcspec_path = args.get(5).map(|s| s.as_str());
+            let cli_gpu_map = args.get(6).map(|s| s.as_str());
 
+            if funcname.is_empty() {
+                eprintln!("create_func_pod requires a snapshot key (e.g. public/default/mi-e2e-a/1/0)");
+                std::process::exit(1);
+            }
+            if create_type_str.eq_ignore_ascii_case("restore") {
+                eprintln!("restore creates go through: restore_pod <snapshot_key> [id]");
+                std::process::exit(1);
+            }
             let create_type = match create_type_str.to_lowercase().as_str() {
                 "snapshot" => na::CreatePodType::Snapshot,
-                "restore" => na::CreatePodType::Restore,
                 _ => na::CreatePodType::Normal,
             };
 
@@ -249,7 +253,129 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Error: {}", resp.error);
             }
         }
-        "list_pods" => {
+        "restore_pod" => {
+            // restore_pod <snapshot_key> [id] — key from list_snapshot; parks at
+            // Standby (no GPU), activate with resume_pod.
+            let key = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let mut it = key.split('/');
+            let tenant = it.next().unwrap_or("public").to_string();
+            let namespace = it.next().unwrap_or("default").to_string();
+            let funcname = it.next().unwrap_or("").to_string();
+            let fp_hint = it.next().and_then(|s| s.parse::<i64>().ok());
+            let id_arg = args.get(4).map(|s| s.as_str()).unwrap_or("rand");
+            if funcname.is_empty() || !key.contains('/') {
+                eprintln!("restore_pod requires a snapshot key from list_snapshot (e.g. public/default/mi-e2e-a/1/0)");
+                std::process::exit(1);
+            }
+            let id = if id_arg == "rand" || id_arg.is_empty() {
+                let n: u64 = rand::random();
+                format!("{}", n % 1000000)
+            } else {
+                id_arg.to_string()
+            };
+
+            let host = extract_host(na_addr);
+            let state_svc_addr = format!("http://{}:{}", host, STATE_SVC_PORT);
+            let mut svc = ixmeta::ix_meta_service_client::IxMetaServiceClient::connect(
+                state_svc_addr.clone(),
+            )
+            .await?;
+            let list_req = tonic::Request::new(ixmeta::ListRequestMessage {
+                obj_type: "pod".to_string(),
+                tenant: tenant.to_string(),
+                namespace: namespace.to_string(),
+                revision: 0,
+                label_selector: String::new(),
+                field_selector: String::new(),
+            });
+            let response = svc.list(list_req).await?;
+            let resp = response.into_inner();
+            if !resp.error.is_empty() {
+                eprintln!("restore_pod: listing snapshots failed: {}", resp.error);
+                std::process::exit(1);
+            }
+            let mut funcspec_str = String::new();
+            let mut fprevision: i64 = 1;
+            for obj in &resp.objs {
+                let data: serde_json::Value =
+                    serde_json::from_str(&obj.data).unwrap_or_default();
+                let spec = data.get("spec");
+                let is_snapshot = spec
+                    .and_then(|s| s.get("create_type"))
+                    .and_then(|c| c.as_str())
+                    == Some("Snapshot");
+                let fname = spec
+                    .and_then(|s| s.get("funcname"))
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("");
+                let fid = spec
+                    .and_then(|s| s.get("id"))
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("");
+                let fprev = spec
+                    .and_then(|s| s.get("fprevision"))
+                    .and_then(|f| f.as_i64());
+                if is_snapshot
+                    && fname == funcname
+                    && fid == "0"
+                    && fp_hint.map(|p| fprev == Some(p)).unwrap_or(true)
+                {
+                    fprevision = fprev.unwrap_or(1);
+                    funcspec_str = spec
+                        .and_then(|s| s.get("funcspec"))
+                        .map(|f| f.to_string())
+                        .unwrap_or_default();
+                    break;
+                }
+            }
+            if funcspec_str.is_empty() {
+                eprintln!("restore_pod: no snapshot found for {}/{}", funcname, fprevision);
+                std::process::exit(1);
+            }
+
+            let alloc_resources = serde_json::json!({
+                "nodename": "",
+                "CPU": 1000,
+                "Mem": 8000,
+                "CacheMem": 0,
+                "GPUType": "",
+                "GPUs": {
+                    "totalSlotCnt": 170,
+                    "map": {},
+                    "slotSize": 268435456
+                },
+                "MaxContextPerGPU": 1
+            });
+
+            let mut client =
+                na::node_agent_service_client::NodeAgentServiceClient::connect(na_addr.to_string())
+                    .await?;
+            let request = tonic::Request::new(na::CreateFuncPodReq {
+                tenant: tenant.to_string(),
+                namespace: namespace.to_string(),
+                funcname: funcname.to_string(),
+                fprevision,
+                id: id.to_string(),
+                labels: Vec::new(),
+                annotations: Vec::new(),
+                create_type: na::CreatePodType::Restore.into(),
+                funcspec: funcspec_str,
+                alloc_resources: alloc_resources.to_string(),
+                resource_quota: alloc_resources.to_string(),
+                terminate_pods: Vec::new(),
+            });
+
+            println!("Restoring snapshot {}/{} as pod id {} ...", funcname, fprevision, id);
+            let response = client.create_func_pod(request).await?;
+            let resp = response.into_inner();
+
+            if resp.error.is_empty() {
+                println!("Success! IP address: {}", resp.ipaddress);
+            } else {
+                println!("Error: {}", resp.error);
+            }
+        }
+        "list_pod" => {
             let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("");
             let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("");
 
@@ -312,12 +438,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if keys.is_empty() { "-".to_string() } else { keys.join(",") }
                         })
                         .unwrap_or_else(|| "-".to_string());
+                    let gpu_need = data.get("spec")
+                        .and_then(|s| s.get("funcspec"))
+                        .and_then(|r| r.get("resources"))
+                        .and_then(|r| r.get("GPU"))
+                        .and_then(|g| g.get("Count"))
+                        .and_then(|c| c.as_i64())
+                        .unwrap_or(0);
                     let port_str = if port == 0 {
                         "-".to_string()
                     } else {
                         port.to_string()
                     };
-                    println!("  {}  podstate={}  gpu={}  port={}", obj.name, state, gpu, port_str);
+                    println!(
+                        "  {}  podstate={}  gpu_need={}  gpu_alloc={}  port={}",
+                        obj.name, state, gpu_need, gpu, port_str
+                    );
                 }
             }
         }
@@ -394,10 +530,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if create_type != "Snapshot" {
                         continue;
                     }
-                    // Snapshots are checkpoint registrations, not pods: they have
-                    // no lifecycle state and no pod resources (gpu/port); listing
-                    // one means it is built and restorable from disk.
-                    println!("  {}", obj.name);
+                    // Snapshot records are registrations, not pods; gpus=N is
+                    // the funcspec GPU count needed to restore.
+                    let gpus = data.get("spec")
+                        .and_then(|s| s.get("funcspec"))
+                        .and_then(|f| f.get("resources"))
+                        .and_then(|r| r.get("GPU"))
+                        .and_then(|g| g.get("Count"))
+                        .and_then(|c| c.as_u64());
+                    match gpus {
+                        Some(n) => println!("  {}  gpus={}", obj.name, n),
+                        None => println!("  {}", obj.name),
+                    }
                     found += 1;
                 }
                 if found == 0 {
@@ -451,14 +595,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "read_pod_log" => {
-            let tenant = args.get(3).map(|s| s.as_str()).unwrap_or("public");
-            let namespace = args.get(4).map(|s| s.as_str()).unwrap_or("default");
-            let funcname = args.get(5).map(|s| s.as_str()).unwrap_or("");
-            let fprevision: i64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(1);
-            let id = args.get(7).map(|s| s.as_str()).unwrap_or("1");
+            // read_pod_log <podkey> — e.g. public/default/mi-e2e-a/1/6001
+            let key = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let mut it = key.split('/');
+            let tenant = it.next().unwrap_or("public").to_string();
+            let namespace = it.next().unwrap_or("default").to_string();
+            let funcname = it.next().unwrap_or("").to_string();
+            let fprevision: i64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let id = it.next().unwrap_or("").to_string();
 
-            if funcname.is_empty() {
-                eprintln!("read_pod_log requires a funcname");
+            if funcname.is_empty() || id.is_empty() {
+                eprintln!("read_pod_log requires a podkey (e.g. public/default/mi-e2e-a/1/6001)");
                 std::process::exit(1);
             }
 
@@ -474,7 +621,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id: id.to_string(),
             });
 
-            println!("Reading pod log for {}/{}/{}/{}/{} ...", tenant, namespace, funcname, fprevision, id);
+            println!("Reading pod log for {} ...", key);
             let response = client.read_pod_log(request).await?;
             let resp = response.into_inner();
 
@@ -512,7 +659,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "resume_pod" => {
             let podkey = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            let alloc_resources = args.get(4).map(|s| s.as_str()).unwrap_or("");
+            // $4 = GPU list ("0", "0,1", ...); a full alloc JSON also accepted.
+            let gpus_arg = args.get(4).map(|s| s.as_str()).unwrap_or("0");
+            let alloc_resources: String = if gpus_arg.starts_with('{') {
+                gpus_arg.to_string()
+            } else {
+                let mut map = serde_json::Map::new();
+                for g in gpus_arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(
+                        g.to_string(),
+                        serde_json::json!({"contextCnt": 1, "slotCnt": 170, "ncclCnt": 1}),
+                    );
+                }
+                serde_json::json!({
+                    "nodename": "",
+                    "CPU": 1000,
+                    "Mem": 8000,
+                    "CacheMem": 0,
+                    "GPUType": "",
+                    "GPUs": {"totalSlotCnt": 170, "map": map, "slotSize": 268435456},
+                    "MaxContextPerGPU": 1
+                })
+                .to_string()
+            };
             let terminate_pods_arg = args.get(5).map(|s| s.as_str()).unwrap_or("");
 
             let (tenant, namespace, funcname, fprevision, id) =
@@ -520,10 +689,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("resume_pod: {}", e);
                     std::process::exit(1);
                 });
-            if alloc_resources.is_empty() {
-                eprintln!("resume_pod requires an alloc_resources JSON string");
-                std::process::exit(1);
-            }
 
             // terminate_pods: comma-separated pod refs, each "<funcname>/<id>" (uses
             // the resume pod's tenant/namespace/fprevision) or a full
