@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::*;
 use crate::data_obj::{DataObject, DataObjectMgr};
+use crate::obj_mgr::pod_mgr::RuntimeType;
 use crate::resource::{GPUResource, Resources, Standby, StandbyType, DEFAULT_PARALLEL_LEVEL};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -95,13 +96,36 @@ impl SnapshotMeta {
     }
 }
 
+/// CR-only restore metadata carried on the shared `snapshot` object. Resource
+/// accounting is NOT here — `SnapshotInfo` is populated for CR too, so the
+/// scheduler's per-state charges work with no CR branch.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CrSnapshotInfo {
+    pub checkpoint_tar: String,
+    pub baked_ip: String,
+    /// e.g. "0,1" — the template's TP width.
+    pub gpu_map: String,
+    pub funcspec_json: String,
+    pub created_at: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ContainerSnapshot {
     pub funckey: String,
     pub nodename: String,
     pub state: SnapshotState,
+
+    /// Routing discriminant only (`snapshot_allowed_on_node`). Old ixruntime
+    /// rows and partially-republished state deserialize as `IxRuntime`.
+    #[serde(default)]
+    pub runtime: RuntimeType,
+
     pub meta: SnapshotMeta,
     pub info: SnapshotInfo,
+
+    /// Present only for `runtime == CrRuntime`.
+    #[serde(default)]
+    pub cr: Option<CrSnapshotInfo>,
 }
 
 impl ContainerSnapshot {

@@ -18,6 +18,7 @@ use inferxlib::obj_mgr::funcpolicy_mgr::FuncPolicy;
 use inferxlib::obj_mgr::funcpolicy_mgr::FuncPolicySpec;
 use inferxlib::obj_mgr::funcstatus_mgr::FunctionStatus;
 use inferxlib::obj_mgr::pod_mgr::Runtime;
+use inferxlib::obj_mgr::pod_mgr::RuntimeType;
 use lru::LruCache;
 use once_cell::sync::Lazy;
 use rand::prelude::SliceRandom;
@@ -516,21 +517,38 @@ impl FuncStatus {
 
                         let req = &req.req;
 
-                        let peer = match PEER_MGR.LookforPeer(pod.pod.object.spec.ipAddr) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                return Err(e);
+                        // CR / Nvidia pods are host-networked: reach them at
+                        // host_ip:host_port directly, no TSOT peer lookup. This
+                        // is the primary CR path (a queued lease fulfilled once
+                        // the pod reaches Ready after a resume).
+                        let resp = if pod.pod.direct_host_network() {
+                            let ipaddr = IpAddress::FromString(&pod.pod.object.spec.host_ip)
+                                .unwrap();
+                            na::LeaseWorkerResp {
+                                error: "".to_owned(),
+                                id: pod.pod.object.spec.id.clone(),
+                                ipaddr: ipaddr.0,
+                                keepalive: false,
+                                hostipaddr: ipaddr.0,
+                                hostport: pod.pod.object.spec.host_port as u32,
+                                hostnetwork: true,
                             }
-                        };
-
-                        let resp = na::LeaseWorkerResp {
-                            error: "".to_owned(),
-                            id: pod.pod.object.spec.id.clone(),
-                            ipaddr: pod.pod.object.spec.ipAddr,
-                            keepalive: false,
-                            hostipaddr: peer.hostIp,
-                            hostport: peer.port as u32,
-                            hostnetwork: pod.pod.NvidiaRuntime(),
+                        } else {
+                            let peer = match PEER_MGR.LookforPeer(pod.pod.object.spec.ipAddr) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    return Err(e);
+                                }
+                            };
+                            na::LeaseWorkerResp {
+                                error: "".to_owned(),
+                                id: pod.pod.object.spec.id.clone(),
+                                ipaddr: pod.pod.object.spec.ipAddr,
+                                keepalive: false,
+                                hostipaddr: peer.hostIp,
+                                hostport: peer.port as u32,
+                                hostnetwork: false,
+                            }
                         };
 
                         match tx.send(resp) {
@@ -824,6 +842,30 @@ impl SchedulerHandler {
         handler
     }
 
+    /// A `CrRuntime` func belongs only on a `CrContainer` node, an `IxRuntime`
+    /// func only on a non-CR node. Used to gate snapshot creation and — since
+    /// resume/standby placement only lands on nodes that already have a
+    /// snapshot — asserted again on the resume/standby paths so a future
+    /// refactor that breaks the transitive guarantee fails loudly.
+    fn func_runtime_allows_node(&self, funcid: &str, nodename: &str) -> bool {
+        let Some(func_status) = self.funcs.get(funcid) else {
+            return false;
+        };
+
+        let Some(node_status) = self.nodes.get(nodename) else {
+            return false;
+        };
+
+        match func_status.func.object.spec.runtime {
+            RuntimeType::CrRuntime => node_status.node.object.runtime == Runtime::CrContainer,
+            RuntimeType::IxRuntime => node_status.node.object.runtime != Runtime::CrContainer,
+        }
+    }
+
+    fn snapshot_allowed_on_node(&self, funcid: &str, nodename: &str) -> bool {
+        self.func_runtime_allows_node(funcid, nodename)
+    }
+
     fn IsPlatformSharedFunc(tenant: &str, namespace: &str) -> bool {
         tenant == PLATFORM_TENANT && namespace == PLATFORM_SHARED_NAMESPACE
     }
@@ -837,6 +879,13 @@ impl SchedulerHandler {
     }
 
     fn TenantIsGpuCapExempt(tenant: &str) -> bool {
+        tenant == PLATFORM_TENANT || tenant == "public"
+    }
+
+    /// Platform-owned tenants are not charged for standby / snapshot GPU time
+    /// (CR funcs are mostly platform-shared models). Same set as
+    /// `TenantIsGpuCapExempt`.
+    fn TenantIsBillingExempt(tenant: &str) -> bool {
         tenant == PLATFORM_TENANT || tenant == "public"
     }
 
@@ -1240,15 +1289,19 @@ impl SchedulerHandler {
                         panic!("Critical error: Cannot restore pod {} - not found in pods map. This indicates a data consistency issue (possible pod_key corruption or race condition). Scheduler state is inconsistent and must be restarted.", pod_key);
                     }
 
-                    // 3. Restore terminated pods to Idle
+                    // 3. Restore terminated pods to Idle. The RPC never reached the
+                    //    NA, so a CR victim was never swapped out — it is still a
+                    //    live Ready instance and just needs to rejoin the idle pool
+                    //    (it was never added to stoppingPods).
                     for terminated_podkey in &terminated_pod_keys {
                         if let Some(terminated_worker) = self.pods.get(terminated_podkey) {
                             let pod_nodename = terminated_worker.pod.object.spec.nodename.clone();
                             let pod_funcid = terminated_worker.pod.FuncKey();
+                            let is_cr = terminated_worker.pod.direct_host_network();
 
-                            // Remove from both node and func stoppingPods
                             if let Some(nodeStatus) = self.nodes.get_mut(&pod_nodename) {
-                                if nodeStatus.RemoveStoppingPod(terminated_podkey) {
+                                let restore = nodeStatus.RemoveStoppingPod(terminated_podkey) || is_cr;
+                                if restore {
                                     terminated_worker.SetState(WorkerPodState::Idle);
                                     self.idlePods.put(terminated_podkey.clone(), ());
 
@@ -1802,7 +1855,7 @@ impl SchedulerHandler {
                     &podKey
                 );
 
-                if pod.object.spec.runtime != Runtime::InferX {
+                if pod.direct_host_network() {
                     let ipaddr = IpAddress::FromString(&pod.object.spec.host_ip).unwrap();
                     let resp = na::LeaseWorkerResp {
                         error: String::new(),
@@ -1811,7 +1864,7 @@ impl SchedulerHandler {
                         keepalive: true,
                         hostipaddr: ipaddr.0,
                         hostport: pod.object.spec.host_port as u32,
-                        hostnetwork: pod.NvidiaRuntime(),
+                        hostnetwork: true,
                     };
                     tx.send(resp).unwrap();
                     return Ok(());
@@ -2345,6 +2398,10 @@ impl SchedulerHandler {
             return;
         }
 
+        if Self::TenantIsBillingExempt(&pod.tenant) {
+            return;
+        }
+
         let pod_key = pod.PodKey();
         let nodename = &pod.object.spec.nodename;
         let tenant = &pod.tenant;
@@ -2485,6 +2542,10 @@ impl SchedulerHandler {
 
         // Collect ticks to emit and keys to update
         for (pod_key, session) in &self.snapshot_billing_sessions {
+            if Self::TenantIsBillingExempt(&session.tenant) {
+                continue;
+            }
+
             let interval_ms = now.duration_since(session.last_tick_time).as_millis() as i64;
 
             // Only emit if there's meaningful interval (> 0)
@@ -2541,6 +2602,10 @@ impl SchedulerHandler {
     fn start_standby_billing(&mut self, funckey: &str) {
         // Idempotent: skip if session already exists for this model
         if self.standby_billing_sessions.contains_key(funckey) {
+            return;
+        }
+
+        if Self::TenantIsBillingExempt(funckey.split('/').next().unwrap_or("")) {
             return;
         }
 
@@ -2690,6 +2755,10 @@ impl SchedulerHandler {
         let mut ticks_to_emit = Vec::new();
 
         for (key, session) in &self.standby_billing_sessions {
+            if Self::TenantIsBillingExempt(&session.tenant) {
+                continue;
+            }
+
             let interval_ms = now.duration_since(session.last_tick_time).as_millis() as i64;
 
             if interval_ms > 0 {
@@ -3320,16 +3389,25 @@ impl SchedulerHandler {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub fn StandyResource(&self, funcId: &str, nodename: &str) -> Resources {
-        let snapshot = self
-            .snapshots
+    /// The snapshot for `funcId` on `nodename`. A missing entry means a race
+    /// (resume/standby placement targeting a node whose snapshot vanished) —
+    /// degrade to a retryable lease error rather than panic. CR and ixruntime
+    /// resume/standby paths only ever target nodes present in `self.snapshots`.
+    fn Snapshot4Node(&self, funcId: &str, nodename: &str) -> Result<ContainerSnapshot> {
+        self.snapshots
             .get(funcId)
-            .unwrap()
-            .get(nodename)
-            .unwrap()
-            .clone();
+            .and_then(|m| m.get(nodename))
+            .cloned()
+            .ok_or_else(|| {
+                Error::SchedulerNoEnoughResource(format!(
+                    "no snapshot for func {} on node {}",
+                    funcId, nodename
+                ))
+            })
+    }
 
-        return snapshot.StandbyResource();
+    pub fn StandyResource(&self, funcId: &str, nodename: &str) -> Result<Resources> {
+        Ok(self.Snapshot4Node(funcId, nodename)?.StandbyResource())
     }
 
     // when doing resume, the final resources needed for the pod
@@ -3338,14 +3416,8 @@ impl SchedulerHandler {
         funcResource: &Resources,
         funcId: &str,
         nodename: &str,
-    ) -> Resources {
-        let snapshot = self
-            .snapshots
-            .get(funcId)
-            .unwrap()
-            .get(nodename)
-            .unwrap()
-            .clone();
+    ) -> Result<Resources> {
+        let snapshot = self.Snapshot4Node(funcId, nodename)?;
 
         let cacheMemory = snapshot.ReadyCacheMemory();
 
@@ -3360,7 +3432,7 @@ impl SchedulerHandler {
         }
 
         readyResource.gpu.contextCount = 1;
-        return readyResource;
+        return Ok(readyResource);
     }
 
     // when doing resume, the extra resource is required for node allocation
@@ -3369,9 +3441,9 @@ impl SchedulerHandler {
         funcResource: &Resources,
         funcId: &str,
         nodename: &str,
-    ) -> Resources {
-        let mut extraResource = self.ReadyResource(funcResource, funcId, nodename);
-        let standbyResource = self.StandyResource(funcId, nodename);
+    ) -> Result<Resources> {
+        let mut extraResource = self.ReadyResource(funcResource, funcId, nodename)?;
+        let standbyResource = self.StandyResource(funcId, nodename)?;
         // error!("extraResource   is {:?}", &extraResource);
         // error!("standbyResource is {:?}", &standbyResource);
         if extraResource.memory > standbyResource.memory {
@@ -3386,7 +3458,7 @@ impl SchedulerHandler {
             extraResource.cacheMemory = 0;
         }
         // the standby resource only incldue memory and cache
-        return extraResource;
+        return Ok(extraResource);
     }
 
     // the cache memory usage when in ready state for the snapshot
@@ -3453,6 +3525,14 @@ impl SchedulerHandler {
         // go through candidate list to look for node has enough free resource, if so return
         // TODO may need wait for nodes info to be available
         for nodename in candidateNodes {
+            if !self.func_runtime_allows_node(&func.Id(), nodename) {
+                error!(
+                    "FindNode4Pod: skipping node {} — runtime mismatch for func {}",
+                    nodename,
+                    func.Id()
+                );
+                continue;
+            }
             let node = self.nodes.get(nodename).unwrap();
 
             if Self::PRINT_SCHEDER_INFO {
@@ -3488,7 +3568,7 @@ impl SchedulerHandler {
                 // snapshot need to take whole gpu
                 func.object.spec.SnapshotResource(contextCount as u64)
             } else {
-                self.ReqResumeResource(&func.object.spec.RunningResource(), &func.Id(), &nodename)
+                self.ReqResumeResource(&func.object.spec.RunningResource(), &func.Id(), &nodename)?
             };
 
             let state = nr.CanAlloc(&req, findnodeType != FindNodeType::Resume);
@@ -3552,7 +3632,7 @@ impl SchedulerHandler {
                                     &func.object.spec.RunningResource(),
                                     &func.Id(),
                                     &pod.pod.object.spec.nodename,
-                                )
+                                )?
                             };
                             let state = nr.CanAlloc(&req, findnodeType != FindNodeType::Resume);
                             if state.Ok() {
@@ -3616,7 +3696,9 @@ impl SchedulerHandler {
         let mut nodes = BTreeSet::new();
 
         for (nodename, ns) in &self.nodes {
-            if ns.state == NAState::NodeAgentReady {
+            if ns.state == NAState::NodeAgentReady
+                && ns.node.object.runtime != Runtime::CrContainer
+            {
                 nodes.insert(nodename.to_owned());
             }
         }
@@ -3657,6 +3739,13 @@ impl SchedulerHandler {
             }
             let nodename = &p.pod.object.spec.nodename;
             if !self.IsNodeReady(nodename) {
+                continue;
+            }
+            if !self.func_runtime_allows_node(&funcid, nodename) {
+                error!(
+                    "GetBestResumeWorker: skipping node {} — runtime mismatch for func {}",
+                    nodename, funcid
+                );
                 continue;
             }
             nodes.insert(nodename.clone());
@@ -3854,6 +3943,10 @@ impl SchedulerHandler {
         let nodes: Vec<String> = self.nodes.keys().cloned().collect();
         for funcId in &funcIds {
             for nodename in &nodes {
+                if !self.snapshot_allowed_on_node(funcId, nodename) {
+                    continue;
+                }
+
                 // Skip if snapshot already exists on this node
                 if let Some(snapshots_for_func) = self.snapshots.get(funcId) {
                     if snapshots_for_func.contains_key(nodename) {
@@ -3876,6 +3969,10 @@ impl SchedulerHandler {
     }
 
     pub fn AddSnapshotTask(&mut self, nodename: &str, funcId: &str) {
+        if !self.snapshot_allowed_on_node(funcId, nodename) {
+            return;
+        }
+
         match self.funcs.get(funcId) {
             None => unreachable!(),
             Some(f) => {
@@ -4199,6 +4296,13 @@ impl SchedulerHandler {
     }
 
     pub async fn TryCreateSnapshotOnNode(&mut self, funcId: &str, nodename: &str) -> Result<()> {
+        if !self.snapshot_allowed_on_node(funcId, nodename) {
+            return Err(Error::CommonError(format!(
+                "snapshot runtime mismatch for func {} on node {}",
+                funcId, nodename
+            )));
+        }
+
         // Check if snapshot already exists
         match self.snapshots.get(funcId) {
             None => (),
@@ -4501,7 +4605,9 @@ impl SchedulerHandler {
             match m.get(nodename) {
                 None => (),
                 Some(snapshot) => {
-                    if snapshot.state == SnapshotState::Ready {
+                    if snapshot.state == SnapshotState::Ready
+                        && self.func_runtime_allows_node(funcId, nodename)
+                    {
                         funcPodCnt.insert(funcId.to_owned(), 0);
                     }
                 }
@@ -4621,7 +4727,7 @@ impl SchedulerHandler {
             Some(f) => f.func.clone(),
         };
 
-        let standbyResource = self.StandyResource(funcId, &nodename);
+        let standbyResource = self.StandyResource(funcId, &nodename)?;
 
         // CRITICAL: Allocate standby resource BEFORE RPC to prevent race condition
         // This follows the same pattern as ResumePod and TryCreateSnapshotOnNode
@@ -4830,10 +4936,18 @@ impl SchedulerHandler {
         let nodename = pod.pod.object.spec.nodename.clone();
         let id = pod.pod.object.spec.id.clone();
 
-        let readyResource = self.ReadyResource(&fp.object.spec.RunningResource(), fpKey, &nodename);
+        let readyResource = self.ReadyResource(&fp.object.spec.RunningResource(), fpKey, &nodename)?;
         let standbyResource = pod.pod.object.spec.allocResources.clone();
         nodeResource.Add(&standbyResource)?;
         let resources = nodeResource.Alloc(&readyResource, false)?;
+
+        // A CR/GPU resume must carry concrete physical GPU ids — the CR NA's
+        // find_gpu_conflict is fail-closed on an empty GPU set.
+        debug_assert!(
+            fp.object.spec.resources.gpu.gpuCount == 0 || !resources.gpus.map.is_empty(),
+            "resume alloc for {} has no concrete GPU ids",
+            pod.pod.PodKey()
+        );
 
         {
             // let readyResource =
@@ -4874,8 +4988,17 @@ impl SchedulerHandler {
                 Some(tenant.to_owned())
             }
         });
+        // A CR victim is swapped out by the NA (as a podkey in this resume's
+        // terminate_pods list), not deleted — it re-enters the pool as a Standby
+        // instance. Don't mark it Terminating or wait for a Deleted event; its
+        // resources are reconciled on the Ready→Standby transition (see
+        // SchedulerHandler::UpdatePod). ixruntime victims are still terminated.
         for worker in &terminateWorkers {
-            self.mark_terminating(worker);
+            if worker.pod.direct_host_network() {
+                worker.SetState(WorkerPodState::Standby);
+            } else {
+                self.mark_terminating(worker);
+            }
         }
 
         // 2. Update resource accounting
@@ -4894,14 +5017,22 @@ impl SchedulerHandler {
         {
             let nodeStatus = self.nodes.get_mut(&nodename).unwrap();
 
-            // Add terminated pods to node's stoppingPods so deletion events don't free resources
+            // stoppingPods tracks pods whose Deleted event must not free resources
+            // twice — only ixruntime victims are deleted. CR victims are swapped
+            // out (no delete) and reconciled on their Standby transition.
             for worker in &terminateWorkers {
+                if worker.pod.direct_host_network() {
+                    continue;
+                }
                 let terminated_podkey = worker.pod.PodKey();
                 nodeStatus.AddStoppingPod(&terminated_podkey);
             }
 
             // Also add to each pod's func stoppingPods (pods may belong to different funcs)
             for worker in &terminateWorkers {
+                if worker.pod.direct_host_network() {
+                    continue;
+                }
                 let terminated_podkey = worker.pod.PodKey();
                 let terminated_funckey = worker.pod.FuncKey();
                 if let Some(funcStatus) = self.funcs.get_mut(&terminated_funckey) {
@@ -5864,6 +5995,36 @@ impl SchedulerHandler {
                         "Pod {} transitioned Standby→Resuming, freed standby allocation {}",
                         podKey,
                         serde_json::to_string(&standbyResource).unwrap_or_default()
+                    );
+                }
+
+                // CR swap-out: the NA drives Ready→Swapouting→Standby on its own
+                // (an eviction victim routed through another func's terminate_pods
+                // list), frees the GPU, and clears allocResources.gpus. Reconcile
+                // on the Standby transition — never on a delete — by returning the
+                // difference between the old and new allocation to the node.
+                let was_gpu_active = matches!(
+                    oldPod.pod.object.status.state,
+                    PodState::Ready | PodState::Swapouting
+                );
+                if boxPod.pod.direct_host_network()
+                    && was_gpu_active
+                    && boxPod.pod.object.status.state == PodState::Standby
+                {
+                    nodeStatus
+                        .available
+                        .Add(&oldPod.pod.object.spec.allocResources)?;
+                    nodeStatus
+                        .available
+                        .Sub(&boxPod.pod.object.spec.allocResources)?;
+                    trace!(
+                        "CR pod {} transitioned {:?}→Standby (swap-out), reclaimed {} -> {}",
+                        podKey,
+                        oldPod.pod.object.status.state,
+                        serde_json::to_string(&oldPod.pod.object.spec.allocResources)
+                            .unwrap_or_default(),
+                        serde_json::to_string(&boxPod.pod.object.spec.allocResources)
+                            .unwrap_or_default(),
                     );
                 }
 

@@ -30,6 +30,7 @@ service NodeAgentService {
   rpc ResumePod(ResumePodReq) returns (ResumePodResp) {}
   rpc ReadPodLog(ReadPodLogReq) returns (ReadPodLogResp) {}
   rpc RemoveSnapshot(RemoveSnapshotReq) returns (RemoveSnapshotResp) {}
+  rpc SwapoutPod(CrSwapoutReq) returns (CrSwapoutResp) {}
 }
 
 service IxProxyService {
@@ -460,4 +461,16 @@ message PodEvent {
   EventType eventType = 1;
   int64 revision = 2;
   string pod = 3; 
+}
+
+message CrSwapoutReq {
+  string tenant = 1;
+  string namespace = 2;
+  string funcname = 3;
+  int64  fprevision = 4;
+  string id = 5;
+}
+
+message CrSwapoutResp {
+  string error = 1;
 }

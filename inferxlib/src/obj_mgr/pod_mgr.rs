@@ -72,6 +72,7 @@ impl CreatePodType {
 pub enum Runtime {
     InferX,
     Nvidia,
+    CrContainer,
 }
 
 impl Default for Runtime {
@@ -82,6 +83,18 @@ impl Default for Runtime {
 
 fn default_runtime() -> Runtime {
     Runtime::InferX
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Copy)]
+pub enum RuntimeType {
+    IxRuntime,
+    CrRuntime,
+}
+
+impl Default for RuntimeType {
+    fn default() -> Self {
+        return Self::IxRuntime;
+    }
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -170,6 +183,14 @@ impl FuncPod {
 
     pub fn NvidiaRuntime(&self) -> bool {
         return self.object.spec.runtime == Runtime::Nvidia;
+    }
+
+    /// The pod is reached directly at `host_ip:host_port`, bypassing the TSOT
+    /// overlay, and the gateway must skip the TSOT handshake for it. True for
+    /// Nvidia (deprecated) and CrContainer; use this for anything about *how the
+    /// pod is reached*. `NvidiaRuntime()` stays for Nvidia's lifecycle policy.
+    pub fn direct_host_network(&self) -> bool {
+        return self.object.spec.runtime != Runtime::InferX;
     }
 
     pub fn FuncPodKey(
@@ -297,6 +318,9 @@ pub enum PodState {
 
     // Loading timeout, need rerun
     LoadingTimeout,
+    // CR container: checkpointed and stopped, container removed
+    CrCheckpointed,
+    Swapouting,
 }
 
 impl Default for PodState {
