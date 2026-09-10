@@ -696,7 +696,8 @@
         if (funcStatusState === 'Fail') {
             return { code: 'failed', label: 'Failed' };
         }
-        if ((!Array.isArray(pods) || pods.length === 0) && Array.isArray(fails) && fails.length > 0) {
+        if ((!Array.isArray(pods) || pods.length === 0) && Array.isArray(fails)
+            && fails.some((fail) => String(fail?.state || '').trim() === 'Failed')) {
             return { code: 'failed', label: 'Failed' };
         }
         if (pods.some((pod) => getPodState(pod) === 'Ready')) {

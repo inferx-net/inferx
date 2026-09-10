@@ -550,7 +550,12 @@ impl NodeResources {
         //     self.cacheMemory, free.cacheMemory
         // );
 
-        assert!(self.gpuType == free.gpuType);
+        if self.gpuType != free.gpuType {
+            return Err(Error::CommonError(format!(
+                "GPU type mismatch while adding resources: available={}, returned={}",
+                self.gpuType.0, free.gpuType.0
+            )));
+        }
         self.gpus.Add(&free.gpus);
         // self.cpu += free.cpu;
         self.memory += free.memory;
@@ -868,5 +873,20 @@ impl StandbyType {
         } else {
             return Self::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_rejects_mismatched_gpu_type_without_panicking() {
+        let mut available = NodeResources::default();
+        available.gpuType = GPUType("NVIDIA A100".to_owned());
+        let mut returned = NodeResources::default();
+        returned.gpuType = GPUType::Any();
+
+        assert!(available.Add(&returned).is_err());
     }
 }

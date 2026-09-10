@@ -235,6 +235,15 @@ impl NodeStatus {
         return Ok(());
     }
 
+    pub fn RemovePendingPodAndFree(&mut self, podKey: &str) -> Result<bool> {
+        let Some(pendingPod) = self.pendingPods.remove(podKey) else {
+            return Ok(false);
+        };
+
+        self.FreeResource(&pendingPod.allocResources, podKey)?;
+        return Ok(true);
+    }
+
     pub fn AddPod(&mut self, pod: &WorkerPod) -> Result<()> {
         let podKey = pod.pod.PodKey();
 
@@ -1238,17 +1247,13 @@ impl SchedulerHandler {
 
                     // 1. Restore ready resource allocation
                     if let Some(nodeStatus) = self.nodes.get_mut(nodename) {
-                        // Add back the ready resources that were reserved
-                        nodeStatus.available.Add(resources)?;
-
-                        // Remove from pending pods
-                        nodeStatus.pendingPods.remove(pod_key);
-
+                        let restored = nodeStatus.RemovePendingPodAndFree(pod_key)?;
                         info!(
-                            "Restored {} ready allocation for pod {} on node {}, available is now {:#?}",
-                            serde_json::to_string(&resources).unwrap_or_default(),
+                            "Restore pending allocation for pod {} on node {} restored={} resources={} available is now {:#?}",
                             pod_key,
                             nodename,
+                            restored,
+                            serde_json::to_string(&resources).unwrap_or_default(),
                             &nodeStatus.available
                         );
                     }
@@ -1495,15 +1500,13 @@ impl SchedulerHandler {
 
                     // Clean up pending pod tracking
                     if let Some(nodeStatus) = self.nodes.get_mut(nodename) {
-                        // Remove from pending pods
-                        nodeStatus.pendingPods.remove(podkey);
-
-                        // Free allocated resources
-                        nodeStatus.FreeResource(resources, podkey)?;
-
+                        let restored = nodeStatus.RemovePendingPodAndFree(podkey)?;
                         trace!(
-                            "Freed resources for failed pod {} on node {}, will retry via task queue",
-                            podkey, nodename
+                            "Freed resources for failed pod {} on node {} restored={} resources={}, will retry via task queue",
+                            podkey,
+                            nodename,
+                            restored,
+                            serde_json::to_string(resources).unwrap_or_default()
                         );
                     }
 
@@ -2250,10 +2253,13 @@ impl SchedulerHandler {
 
         // 2. Remove pending pod from node and free snapshot resource
         if let Some(nodeStatus) = self.nodes.get_mut(nodename) {
-            nodeStatus.pendingPods.remove(podkey);
-            // Free the allocated snapshot resource
-            // We need to free using resources parameter passed in, as it's the NodeResources that was allocated
-            nodeStatus.FreeResource(resources, "CleanupDuplicateSnapshot")?;
+            let restored = nodeStatus.RemovePendingPodAndFree(podkey)?;
+            info!(
+                "Duplicate snapshot cleanup for pod {} restored={} resources={}",
+                podkey,
+                restored,
+                serde_json::to_string(resources).unwrap_or_default()
+            );
         }
 
         // 3. Remove pending pod from func
@@ -3418,21 +3424,57 @@ impl SchedulerHandler {
         nodename: &str,
     ) -> Result<Resources> {
         let snapshot = self.Snapshot4Node(funcId, nodename)?;
-
-        let cacheMemory = snapshot.ReadyCacheMemory();
-
         let mut readyResource = funcResource.clone();
 
+        let cacheMemory =
+            Self::ReadyCacheMemoryForRuntime(readyResource.cacheMemory, &snapshot);
         readyResource.cacheMemory = cacheMemory;
-
-        if readyResource.readyMemory > 0 {
-            readyResource.memory = readyResource.readyMemory;
-        } else {
-            readyResource.memory -= cacheMemory;
-        }
+        readyResource.memory = Self::ReadyMemoryForRuntime(
+            readyResource.memory,
+            readyResource.readyMemory,
+            cacheMemory,
+            snapshot.runtime,
+        );
 
         readyResource.gpu.contextCount = 1;
         return Ok(readyResource);
+    }
+
+    fn ReadyCacheMemoryForRuntime(funcCacheMemory: u64, snapshot: &ContainerSnapshot) -> u64 {
+        match snapshot.runtime {
+            RuntimeType::CrRuntime => funcCacheMemory,
+            RuntimeType::IxRuntime => snapshot.ReadyCacheMemory(),
+        }
+    }
+
+    fn ReadyMemoryForRuntime(
+        memory: u64,
+        readyMemory: u64,
+        cacheMemory: u64,
+        runtime: RuntimeType,
+    ) -> u64 {
+        match runtime {
+            RuntimeType::CrRuntime => {
+                if readyMemory > 0 {
+                    readyMemory
+                } else {
+                    memory
+                }
+            }
+            RuntimeType::IxRuntime => Self::ReadyMemoryAfterCache(
+                memory,
+                readyMemory,
+                cacheMemory,
+            ),
+        }
+    }
+
+    fn ReadyMemoryAfterCache(memory: u64, readyMemory: u64, cacheMemory: u64) -> u64 {
+        if readyMemory > 0 {
+            readyMemory
+        } else {
+            memory.saturating_sub(cacheMemory)
+        }
     }
 
     // when doing resume, the extra resource is required for node allocation
@@ -4285,7 +4327,7 @@ impl SchedulerHandler {
             &func.namespace,
             &func.name,
             func.Version(),
-            &format!("{id}"),
+            &Self::StartWorkerPodId(na::CreatePodType::Snapshot, id),
         );
 
         let pendingPod = PendingPod::New(&nodename, &podKey, funcId, &resources);
@@ -5112,9 +5154,10 @@ impl SchedulerHandler {
         let funcname = &func.name;
         let fpRevision = func.Version();
         let id = UID.get().unwrap().Get().await? as u64;
+        let pod_id = Self::StartWorkerPodId(createType.clone(), id);
 
         // Build pod key and func id for tracking
-        let podkey = FuncPod::FuncPodKey(tenant, namespace, funcname, fpRevision, &format!("{id}"));
+        let podkey = FuncPod::FuncPodKey(tenant, namespace, funcname, fpRevision, &pod_id);
         let funcid = FuncPod::FuncObjectKey(tenant, namespace, funcname, fpRevision);
 
         // Clone data needed for the async task
@@ -5173,6 +5216,7 @@ impl SchedulerHandler {
         let create_type_copy = createType.clone();
         let cleanup_resources_clone = cleanup_resources.clone();
         let terminated_pod_keys_clone = terminated_pod_keys.clone();
+        let request_pod_id = pod_id.clone();
 
         // Spawn RPC with semaphore limits and timeout
         self.spawn_rpc(
@@ -5187,7 +5231,7 @@ impl SchedulerHandler {
                     namespace: namespace.clone(),
                     funcname: funcname.clone(),
                     fprevision: fpRevision,
-                    id: format!("{id}"),
+                    id: request_pod_id,
                     labels: Vec::new(),
                     annotations: annotations,
                     create_type: createType.into(),
@@ -5236,6 +5280,14 @@ impl SchedulerHandler {
         );
 
         return Ok(id);
+    }
+
+    fn StartWorkerPodId(createType: na::CreatePodType, generated_id: u64) -> String {
+        if createType == na::CreatePodType::Snapshot {
+            "0".to_owned()
+        } else {
+            generated_id.to_string()
+        }
     }
 
     /// Resume a standby worker pod to Ready state (non-blocking, async) with spawn_rpc
@@ -6274,6 +6326,26 @@ impl SchedulerHandler {
             )));
         }
 
+        for nodeStatus in self.nodes.values_mut() {
+            let orphanedPendingPods: Vec<String> = nodeStatus
+                .pendingPods
+                .iter()
+                .filter(|(podKey, pendingPod)| {
+                    pendingPod.funcId == key && !self.pods.contains_key(*podKey)
+                })
+                .map(|(podKey, _)| podKey.clone())
+                .collect();
+
+            for podKey in orphanedPendingPods {
+                if nodeStatus.RemovePendingPodAndFree(&podKey)? {
+                    trace!(
+                        "RemoveFunc released orphaned pending pod {} for {} on node {}",
+                        podKey, key, nodeStatus.node.name
+                    );
+                }
+            }
+        }
+
         self.funcs.remove(&key);
         self.funcPods.remove(&key);
         self.funcstatus.remove(&key);
@@ -6291,6 +6363,58 @@ impl SchedulerHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_memory_subtraction_does_not_underflow() {
+        assert_eq!(SchedulerHandler::ReadyMemoryAfterCache(15_000, 0, 15_360), 0);
+        assert_eq!(SchedulerHandler::ReadyMemoryAfterCache(20_000, 0, 15_360), 4_640);
+        assert_eq!(SchedulerHandler::ReadyMemoryAfterCache(15_000, 8_000, 15_360), 8_000);
+    }
+
+    #[test]
+    fn ixruntime_ready_resources_use_snapshot_cache_split() {
+        let mut snapshot = ContainerSnapshot::default();
+        snapshot.runtime = RuntimeType::IxRuntime;
+        snapshot.info.hostMemSize = 2_500 * 1024 * 1024;
+
+        assert_eq!(
+            SchedulerHandler::ReadyCacheMemoryForRuntime(0, &snapshot),
+            3 * 1024
+        );
+        assert_eq!(
+            SchedulerHandler::ReadyMemoryForRuntime(15_000, 0, 3 * 1024, RuntimeType::IxRuntime),
+            11_928
+        );
+    }
+
+    #[test]
+    fn crruntime_ready_resources_use_funcspec_cache_and_mem_fallback() {
+        let mut snapshot = ContainerSnapshot::default();
+        snapshot.runtime = RuntimeType::CrRuntime;
+        snapshot.info.hostMemSize = 2_500 * 1024 * 1024;
+
+        assert_eq!(SchedulerHandler::ReadyCacheMemoryForRuntime(0, &snapshot), 0);
+        assert_eq!(
+            SchedulerHandler::ReadyMemoryForRuntime(15_000, 0, 0, RuntimeType::CrRuntime),
+            15_000
+        );
+        assert_eq!(
+            SchedulerHandler::ReadyMemoryForRuntime(15_000, 4_000, 0, RuntimeType::CrRuntime),
+            4_000
+        );
+    }
+
+    #[test]
+    fn snapshot_workers_use_nodeagent_snapshot_id() {
+        assert_eq!(
+            SchedulerHandler::StartWorkerPodId(na::CreatePodType::Snapshot, 3130),
+            "0"
+        );
+        assert_eq!(
+            SchedulerHandler::StartWorkerPodId(na::CreatePodType::Restore, 3130),
+            "3130"
+        );
+    }
     use inferxlib::obj_mgr::tenant_mgr::SYSTEM_TENANT;
     use inferxlib::obj_mgr::tenant_mgr::{TenantObject, TenantSpec};
     use std::collections::BTreeMap;
@@ -6391,6 +6515,79 @@ mod tests {
         pod.SetIdle(SetIdleSource::UpdatePod);
 
         assert_eq!(*pod.consumer_tenant.lock().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn remove_func_releases_orphaned_pending_pod_resources_once() {
+        let mut handler = SchedulerHandler::default();
+        let function = make_function("inferx", "endpoint", "model", 7);
+        let func_id = function.Id();
+        handler.funcs.insert(
+            func_id.clone(),
+            FuncStatus::New(function.clone(), BTreeMap::new()).unwrap(),
+        );
+
+        let mut node = Node::default();
+        node.name = "node1".to_owned();
+        let mut total = NodeResources::default();
+        total.nodename = node.name.clone();
+        total.memory = 100;
+        let mut node_status = NodeStatus::New(node, total, BTreeMap::new()).unwrap();
+
+        let mut allocation = NodeResources::default();
+        allocation.nodename = "node1".to_owned();
+        allocation.memory = 30;
+        node_status.available.Sub(&allocation).unwrap();
+
+        let pod_key = "inferx/endpoint/model/7/8";
+        let pending = PendingPod::New("node1", pod_key, &func_id, &allocation);
+        node_status.AddPendingPod(&pending).unwrap();
+        handler.nodes.insert("node1".to_owned(), node_status);
+
+        handler.RemoveFunc(function).unwrap();
+
+        let node_status = handler.nodes.get_mut("node1").unwrap();
+        assert_eq!(node_status.available.memory, 100);
+        assert!(!node_status.pendingPods.contains_key(pod_key));
+        assert!(!node_status.RemovePendingPodAndFree(pod_key).unwrap());
+        assert_eq!(node_status.available.memory, 100);
+    }
+
+    #[tokio::test]
+    async fn remove_func_keeps_pending_registered_pod_for_deletion_cleanup() {
+        let mut handler = SchedulerHandler::default();
+        let function = make_function("inferx", "endpoint", "model", 7);
+        let func_id = function.Id();
+        handler.funcs.insert(
+            func_id.clone(),
+            FuncStatus::New(function.clone(), BTreeMap::new()).unwrap(),
+        );
+
+        let pod = make_pod("inferx", "endpoint", "model", 7, "8", 0, PodState::Resuming);
+        let pod_key = pod.pod.PodKey();
+        handler.pods.insert(pod_key.clone(), pod);
+
+        let mut node = Node::default();
+        node.name = "node1".to_owned();
+        let mut total = NodeResources::default();
+        total.nodename = node.name.clone();
+        total.memory = 100;
+        let mut node_status = NodeStatus::New(node, total, BTreeMap::new()).unwrap();
+
+        let mut allocation = NodeResources::default();
+        allocation.nodename = "node1".to_owned();
+        allocation.memory = 30;
+        node_status.available.Sub(&allocation).unwrap();
+        node_status
+            .AddPendingPod(&PendingPod::New("node1", &pod_key, &func_id, &allocation))
+            .unwrap();
+        handler.nodes.insert("node1".to_owned(), node_status);
+
+        handler.RemoveFunc(function).unwrap();
+
+        let node_status = handler.nodes.get("node1").unwrap();
+        assert_eq!(node_status.available.memory, 70);
+        assert!(node_status.pendingPods.contains_key(&pod_key));
     }
 
     #[tokio::test]

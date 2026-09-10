@@ -2651,7 +2651,7 @@ impl SqlAudit {
         fprevision: i64,
     ) -> Result<Vec<PodFailLog>> {
         let query = format!("select tenant, namespace, fpname, fprevision, id, state, createtime, nodename, '' as log, exit_info \
-         from PodFailLog where tenant = '{}' and namespace = '{}' and fpname = '{}' and fprevision = {}", 
+         from PodFailLog where tenant = '{}' and namespace = '{}' and fpname = '{}' and fprevision = {} and state = 'Failed'",
             tenant, namespace, fpname, fprevision);
         let selectQuery = sqlx::query_as::<_, PodFailLog>(&query);
         let logs: Vec<PodFailLog> = match selectQuery.fetch_all(&self.pool).await {

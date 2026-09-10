@@ -2121,8 +2121,13 @@ def infer_model_status(pods, func_status_state, fails=None):
         return MODEL_STATUS_FAILED
 
     # Some failed revisions no longer have pods by the time the dashboard loads.
-    # Current-version fail logs are the remaining durable signal in that case.
-    if len(pod_list) == 0 and len(fail_list) > 0:
+    # Only a Failed audit row is a durable failure signal; successful snapshot
+    # cleanup logs have historically shared the same storage table.
+    if len(pod_list) == 0 and any(
+        str((fail or {}).get("state") or "").strip() == "Failed"
+        for fail in fail_list
+        if isinstance(fail, dict)
+    ):
         return MODEL_STATUS_FAILED
 
     if any(pod_state(pod) == "Ready" for pod in pod_list):
