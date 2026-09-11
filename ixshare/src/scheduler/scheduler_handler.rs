@@ -230,6 +230,13 @@ impl NodeStatus {
 
     pub fn AddPendingPod(&mut self, pendingPod: &PendingPod) -> Result<()> {
         //assert!(self.available.CanAlloc(&pendingPod.resources));
+        info!(
+            "PENDING_POD_TRACE scheduler node add pending pod={} func={} node={} resources={}",
+            pendingPod.podKey,
+            pendingPod.funcId,
+            pendingPod.nodeName,
+            serde_json::to_string(&pendingPod.allocResources).unwrap_or_default()
+        );
         self.pendingPods
             .insert(pendingPod.podKey.clone(), pendingPod.clone());
         return Ok(());
@@ -237,10 +244,22 @@ impl NodeStatus {
 
     pub fn RemovePendingPodAndFree(&mut self, podKey: &str) -> Result<bool> {
         let Some(pendingPod) = self.pendingPods.remove(podKey) else {
+            info!(
+                "PENDING_POD_TRACE scheduler node remove pending miss pod={} node={}",
+                podKey, self.node.name
+            );
             return Ok(false);
         };
 
         self.FreeResource(&pendingPod.allocResources, podKey)?;
+        info!(
+            "PENDING_POD_TRACE scheduler node remove pending freed pod={} func={} node={} resources={} available={}",
+            podKey,
+            pendingPod.funcId,
+            pendingPod.nodeName,
+            serde_json::to_string(&pendingPod.allocResources).unwrap_or_default(),
+            serde_json::to_string(&self.available).unwrap_or_default()
+        );
         return Ok(true);
     }
 
@@ -258,7 +277,15 @@ impl NodeStatus {
                 );
                 self.available.Sub(&pod.pod.object.spec.allocResources)?;
             }
-            Some(_) => (),
+            Some(pendingPod) => {
+                info!(
+                    "PENDING_POD_TRACE scheduler node add pod clears pending pod={} func={} node={} state={:?}",
+                    podKey,
+                    pendingPod.funcId,
+                    pendingPod.nodeName,
+                    pod.pod.object.status.state
+                );
+            }
         }
         self.pods.insert(podKey, pod.clone());
         return Ok(());
@@ -270,7 +297,16 @@ impl NodeStatus {
         if oldPod.pod.object.status.state == PodState::Resuming
             && pod.pod.object.status.state == PodState::Ready
         {
-            self.pendingPods.remove(&podKey);
+            if let Some(pendingPod) = self.pendingPods.remove(&podKey) {
+                info!(
+                    "PENDING_POD_TRACE scheduler node update clears pending pod={} func={} node={} state={:?}->{:?}",
+                    podKey,
+                    pendingPod.funcId,
+                    pendingPod.nodeName,
+                    oldPod.pod.object.status.state,
+                    pod.pod.object.status.state
+                );
+            }
         }
 
         // if pod.pod.object.status.state == PodState::Failed
@@ -288,6 +324,14 @@ impl NodeStatus {
 
     pub fn RemovePod(&mut self, podKey: &str, resources: &NodeResources) -> Result<()> {
         let pendingExist = self.pendingPods.remove(podKey).is_some();
+        if pendingExist {
+            info!(
+                "PENDING_POD_TRACE scheduler node remove pod clears pending pod={} node={} resources={}",
+                podKey,
+                self.node.name,
+                serde_json::to_string(resources).unwrap_or_default()
+            );
+        }
         let exist = match self.pods.remove(podKey) {
             Some(_pod) => true,
             None => false,
@@ -1230,6 +1274,12 @@ impl SchedulerHandler {
                 // Pod will become Ready via Kubernetes informer event later
                 // Standby resources will be freed when Ready event arrives
                 // Don't free standby here to avoid double-free
+                info!(
+                    "PENDING_POD_TRACE scheduler resume rpc complete ok pod={} node={} resources={}",
+                    pod_key,
+                    nodename,
+                    serde_json::to_string(resources).unwrap_or_default()
+                );
                 trace!(
                     "ResumeWorker RPC succeeded for pod {} - waiting for Ready event to free standby allocation",
                     pod_key
@@ -1482,6 +1532,14 @@ impl SchedulerHandler {
         match result {
             Ok(()) => {
                 // RPC succeeded - pod will become Ready via informer event
+                info!(
+                    "PENDING_POD_TRACE scheduler start rpc complete ok type={:?} pod={} func={} node={} resources={}",
+                    create_type,
+                    podkey,
+                    funcid,
+                    nodename,
+                    serde_json::to_string(resources).unwrap_or_default()
+                );
                 trace!(
                     "StartWorker RPC succeeded for {:?} pod {} - waiting for Ready event",
                     create_type,
@@ -4572,7 +4630,7 @@ impl SchedulerHandler {
             &func.namespace,
             &func.name,
             func.Version(),
-            &format!("{id}"),
+            &Self::StartWorkerPodId(na::CreatePodType::Snapshot, id),
         );
 
         let pendingPod = PendingPod::New(&nodename, &podKey, funcId, &resources);
@@ -4843,6 +4901,13 @@ impl SchedulerHandler {
             .unwrap()
             .AddPendingPod(&pendingPod)?;
 
+        info!(
+            "PENDING_POD_TRACE scheduler standby pending tracked pod={} func={} node={} resources={}",
+            podKey,
+            funcId,
+            nodename,
+            serde_json::to_string(&allocResources).unwrap_or_default()
+        );
         trace!(
             "CreateStandby RPC spawned for func {} on node {}, pod {}, waiting for completion",
             funcId,
@@ -5159,6 +5224,17 @@ impl SchedulerHandler {
         // Build pod key and func id for tracking
         let podkey = FuncPod::FuncPodKey(tenant, namespace, funcname, fpRevision, &pod_id);
         let funcid = FuncPod::FuncObjectKey(tenant, namespace, funcname, fpRevision);
+        info!(
+            "PENDING_POD_TRACE scheduler start dispatch type={:?} pod={} func={} node={} na_url={} alloc={} quota={} terminate_pods={:?}",
+            createType,
+            podkey,
+            funcid,
+            nodename,
+            naUrl,
+            serde_json::to_string(allocResources).unwrap_or_default(),
+            serde_json::to_string(resourceQuota).unwrap_or_default(),
+            terminatePods.iter().map(|p| p.pod.PodKey()).collect::<Vec<_>>()
+        );
 
         // Clone data needed for the async task
         let naUrl = naUrl.to_owned();
@@ -5266,6 +5342,10 @@ impl SchedulerHandler {
                     return Err(Error::CommonError(resp.error));
                 }
 
+                info!(
+                    "PENDING_POD_TRACE scheduler start nodeagent accepted pod={} func={} node={}",
+                    podkey_clone, funcid_clone, nodename_owned
+                );
                 Ok(())
             },
             move |result| WorkerHandlerMsg::StartWorkerComplete {
@@ -5311,6 +5391,14 @@ impl SchedulerHandler {
     ) -> Result<()> {
         // Build pod key for tracking completion
         let pod_key = format!("{}/{}/{}/{}/{}", tenant, namespace, funcname, fprevsion, id);
+        info!(
+            "PENDING_POD_TRACE scheduler resume dispatch pod={} node={} na_url={} alloc={} terminate_pods={:?}",
+            pod_key,
+            nodename,
+            naUrl,
+            serde_json::to_string(allocResources).unwrap_or_default(),
+            terminatePods.iter().map(|p| p.pod.PodKey()).collect::<Vec<_>>()
+        );
 
         // Clone data needed for the async task and completion handler
         let naUrl = naUrl.to_owned();
@@ -5320,6 +5408,8 @@ impl SchedulerHandler {
         let id = id.to_owned();
         let allocResources = allocResources.clone();
         let nodename_clone = nodename.to_owned();
+        let nodename_for_rpc = nodename.to_owned();
+        let pod_key_for_rpc = pod_key.clone();
         let resources_for_completion = allocResources.clone();
 
         // Capture terminated pod keys for completion handler
@@ -5367,6 +5457,10 @@ impl SchedulerHandler {
                     return Err(Error::CommonError(resp.error));
                 }
 
+                info!(
+                    "PENDING_POD_TRACE scheduler resume nodeagent accepted pod={} node={}",
+                    pod_key_for_rpc, nodename_for_rpc
+                );
                 Ok(())
             },
             move |result| WorkerHandlerMsg::ResumeWorkerComplete {
