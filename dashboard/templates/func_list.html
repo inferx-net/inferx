@@ -71,6 +71,30 @@
         align-items: center;
     }
 
+    .func-list-actions .model-create-disabled,
+    .empty-model-actions .model-create-disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+        pointer-events: none;
+    }
+
+    .model-payment-warning {
+        margin: 0 0 12px;
+        padding: 10px 12px;
+        border: 1px solid #facc15;
+        border-radius: 8px;
+        background: #fefce8;
+        color: #713f12;
+        font-size: 14px;
+        line-height: 1.4;
+    }
+
+    .model-payment-warning a {
+        color: #854d0e;
+        font-weight: 700;
+        text-decoration: underline;
+    }
+
     .model-catalog-badges {
         margin-top: 6px;
         display: flex;
@@ -138,12 +162,25 @@
 </style>
 
 {% set has_models = funcs is not none and (funcs|length) > 0 %}
+{% set model_create_disabled = can_manage_models and model_create_billing and not model_create_billing.can_create %}
+
+{% if model_create_disabled %}
+<div class="model-payment-warning" role="alert">
+    {{ model_create_billing.warning }}
+    <a href="{{ model_create_billing.add_credits_href }}">Add credits</a>.
+</div>
+{% endif %}
 
 {% if has_models and can_manage_models %}
 <div class="func-list-toolbar">
     <div class="func-list-actions">
+        {% if model_create_disabled %}
+        <span class="ix-btn model-create-disabled" role="link" aria-disabled="true" title="Payment is needed to create models">Deploy From Catalog</span>
+        <span class="ix-btn secondary model-create-disabled" role="link" aria-disabled="true" title="Payment is needed to create models">Build From Scratch</span>
+        {% else %}
         <a class="ix-btn" href="{{ url_for('prefix.CatalogList') }}">Deploy From Catalog</a>
         <a class="ix-btn secondary" href="{{ hosturl }}func_create">Build From Scratch</a>
+        {% endif %}
     </div>
 </div>
 {% endif %}
@@ -303,8 +340,13 @@
     {% if can_manage_models %}
     <p>Deploy a model from the catalog, or build your own from scratch.</p>
     <div class="empty-model-actions">
+        {% if model_create_disabled %}
+        <span class="ix-btn model-create-disabled" role="link" aria-disabled="true" title="Payment is needed to create models">Deploy From Catalog</span>
+        <span class="ix-btn secondary model-create-disabled" role="link" aria-disabled="true" title="Payment is needed to create models">Build From Scratch</span>
+        {% else %}
         <a class="ix-btn" href="{{ url_for('prefix.CatalogList') }}">Deploy From Catalog</a>
         <a class="ix-btn secondary" href="{{ hosturl }}func_create">Build From Scratch</a>
+        {% endif %}
     </div>
     <div class="empty-model-guide">
         Not sure where to start?

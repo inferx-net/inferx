@@ -536,14 +536,18 @@ fn is_unsupported_responses_background(path: &str, body: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        funccall_route_error_response, is_blocked_public_endpoint_inference,
-        is_unsupported_responses_background, normalize_funccall_remaining_uri_path,
-        provider_api_tenant_allowed, provider_models_adapter_for_tenant,
-        resolve_skill_calling_tenant, resolve_subscription_tenant, summarize_funccall_body_for_log,
+        enforce_function_create_update_policy, function_image_namespace,
+        funccall_route_error_response, is_allowed_function_image,
+        is_blocked_public_endpoint_inference, is_unsupported_responses_background,
+        normalize_funccall_remaining_uri_path, provider_api_tenant_allowed,
+        provider_models_adapter_for_tenant, resolve_skill_calling_tenant,
+        resolve_subscription_tenant, summarize_funccall_body_for_log,
     };
     use crate::common::Error;
     use crate::gateway::http_gw::ProviderModelsAdapter;
     use crate::gateway::auth_layer::AccessToken;
+    use inferxlib::data_obj::DataObject;
+    use inferxlib::obj_mgr::func_mgr::{FuncObject, Function};
     use crate::gateway::log_admin::verbose_categories_mask_from_request;
     use axum::http::StatusCode;
     use hyper::body::Bytes;
@@ -590,6 +594,53 @@ mod tests {
             "/v1/responses",
             &serde_json::json!({"background": false})
         ));
+    }
+
+    #[test]
+    fn function_image_policy_allows_only_inferx_and_vllm_namespaces() {
+        for (image, namespace) in [
+            ("inferx/runtime:latest", "inferx"),
+            ("inferx/runtime@sha256:0123456789abcdef", "inferx"),
+            ("vllm/vllm-openai:v0.8.0", "vllm"),
+            ("docker.io/inferx/runtime:latest", "inferx"),
+            ("index.docker.io/vllm/vllm-openai:latest", "vllm"),
+            ("registry-1.docker.io/inferx/runtime:latest", "inferx"),
+        ] {
+            assert_eq!(function_image_namespace(image), Some(namespace));
+            assert!(is_allowed_function_image(image), "{image}");
+        }
+
+        for image in [
+            "",
+            "ubuntu:latest",
+            "python:3.11",
+            "evil/inferx:latest",
+            "ghcr.io/inferx/runtime:latest",
+            "registry.example.com/vllm/vllm-openai:latest",
+            "localhost:5000/inferx/runtime:latest",
+            "inferx",
+            "inferx/runtime latest",
+        ] {
+            assert!(!is_allowed_function_image(image), "{image}");
+        }
+    }
+
+    #[test]
+    fn function_create_update_policy_rejects_non_empty_entrypoint() {
+        let mut function = DataObject::<FuncObject> {
+            objType: Function::KEY.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            namespace: "default".to_owned(),
+            name: "func-a".to_owned(),
+            object: FuncObject::default(),
+            ..Default::default()
+        };
+        function.object.spec.image = "inferx/runtime:latest".to_owned();
+
+        assert!(enforce_function_create_update_policy(&function.DataObject()).is_none());
+
+        function.object.spec.entrypoint = vec!["/bin/sh".to_owned()];
+        assert!(enforce_function_create_update_policy(&function.DataObject()).is_some());
     }
 
     #[test]
@@ -884,6 +935,36 @@ fn quota_exceeded_response(tenant: &str) -> Response<Body> {
         .unwrap()
 }
 
+fn positive_balance_required_response(tenant: &str) -> Response<Body> {
+    let body = Body::from(format!(
+        "service failure: tenant {} must have a positive balance to create a function",
+        tenant
+    ));
+    Response::builder()
+        .status(StatusCode::PAYMENT_REQUIRED)
+        .body(body)
+        .unwrap()
+}
+
+fn function_image_not_allowed_response(image: &str) -> Response<Body> {
+    let body = Body::from(format!(
+        "service failure: function image '{}' is not allowed; use an inferx/* or vllm/* image",
+        image
+    ));
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .body(body)
+        .unwrap()
+}
+
+fn function_entrypoint_not_allowed_response() -> Response<Body> {
+    let body = Body::from("service failure: function entrypoint must be empty");
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .body(body)
+        .unwrap()
+}
+
 fn tenant_blocked_response(tenant: &str) -> Response<Body> {
     let body = Body::from(format!("service failure: tenant {} is blocked", tenant));
     Response::builder()
@@ -1063,34 +1144,148 @@ pub fn validate_agent_endpoint_published(
         .map_err(|e| format!("{:?}", e))
 }
 
-fn enforce_tenant_quota_for_write(
+enum TenantQuotaWriteDecision {
+    Allowed,
+    QuotaExempt,
+    Denied(Response<Body>),
+}
+
+fn tenant_quota_write_decision(
     token: &Arc<AccessToken>,
     gw: &HttpGateway,
     tenant: &str,
-) -> Option<Response<Body>> {
+) -> TenantQuotaWriteDecision {
     if token.IsInferxAdmin() {
-        return None;
+        return TenantQuotaWriteDecision::Allowed;
     }
 
     match tenant_quota_state(gw, tenant) {
         Ok((quota_exempt, quota_exceeded, disable)) => {
             if disable && tenant != SYSTEM_TENANT {
-                return Some(tenant_blocked_response(tenant));
+                return TenantQuotaWriteDecision::Denied(tenant_blocked_response(tenant));
             }
             if quota_exempt {
-                return None;
+                return TenantQuotaWriteDecision::QuotaExempt;
             }
             if quota_exceeded {
-                return Some(quota_exceeded_response(tenant));
+                return TenantQuotaWriteDecision::Denied(quota_exceeded_response(tenant));
             }
         }
         Err(e) => {
             error!("tenant quota lookup failed for {}: {:?}", tenant, e);
-            return Some(quota_lookup_failed_response(tenant));
+            return TenantQuotaWriteDecision::Denied(quota_lookup_failed_response(tenant));
         }
     };
 
+    TenantQuotaWriteDecision::Allowed
+}
+
+fn enforce_tenant_quota_for_write(
+    token: &Arc<AccessToken>,
+    gw: &HttpGateway,
+    tenant: &str,
+) -> Option<Response<Body>> {
+    match tenant_quota_write_decision(token, gw, tenant) {
+        TenantQuotaWriteDecision::Denied(resp) => Some(resp),
+        TenantQuotaWriteDecision::Allowed | TenantQuotaWriteDecision::QuotaExempt => None,
+    }
+}
+
+async fn enforce_tenant_billing_for_write(
+    token: &Arc<AccessToken>,
+    gw: &HttpGateway,
+    tenant: &str,
+    require_positive_balance: bool,
+) -> Option<Response<Body>> {
+    match tenant_quota_write_decision(token, gw, tenant) {
+        TenantQuotaWriteDecision::Denied(resp) => return Some(resp),
+        TenantQuotaWriteDecision::QuotaExempt => return None,
+        TenantQuotaWriteDecision::Allowed => {}
+    }
+
+    if !require_positive_balance {
+        return None;
+    }
+
+    match gw.sqlBilling.GetTenantCreditBalance(tenant).await {
+        Ok(balance_cents) => {
+            if balance_cents <= 0 {
+                return Some(positive_balance_required_response(tenant));
+            }
+        }
+        Err(e) => {
+            error!("tenant balance lookup failed for {}: {:?}", tenant, e);
+            return Some(quota_lookup_failed_response(tenant));
+        }
+    }
+
     None
+}
+
+fn function_image_namespace(image: &str) -> Option<&str> {
+    let image = image.trim();
+    if image.is_empty() || image.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let repository = image.split('@').next().unwrap_or(image);
+    let repository = match repository.rsplit_once(':') {
+        Some((repo, tag)) if !repo.is_empty() && !tag.contains('/') => repo,
+        _ => repository,
+    };
+
+    let parts: Vec<&str> = repository.split('/').collect();
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+
+    let first = parts[0];
+    if matches!(
+        first,
+        "docker.io" | "index.docker.io" | "registry-1.docker.io"
+    ) {
+        return parts.get(1).copied();
+    }
+
+    if first.contains('.') || first.contains(':') || first == "localhost" {
+        return None;
+    }
+
+    Some(first)
+}
+
+fn is_allowed_function_image(image: &str) -> bool {
+    matches!(function_image_namespace(image), Some("inferx" | "vllm"))
+}
+
+fn enforce_function_create_update_policy(dataobj: &DataObject<Value>) -> Option<Response<Body>> {
+    if dataobj.objType.as_str() != Function::KEY {
+        return None;
+    }
+
+    let function = match Function::FromDataObject(dataobj.clone()) {
+        Ok(function) => function,
+        Err(e) => {
+            let body = Body::from(format!("service failure: invalid function object {:?}", e));
+            return Some(
+                Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(body)
+                    .unwrap(),
+            );
+        }
+    };
+
+    let image = function.object.spec.image.trim();
+    if is_allowed_function_image(image) {
+        if function.object.spec.entrypoint.is_empty() {
+            return None;
+        }
+
+        return Some(function_entrypoint_not_allowed_response());
+    }
+
+    Some(function_image_not_allowed_response(image))
 }
 
 fn is_funccall_path(path: &str) -> bool {
@@ -4289,7 +4484,19 @@ async fn CreateObj(
         dataobj.tenant.as_str()
     };
     if GATEWAY_CONFIG.enforceBilling {
-        if let Some(resp) = enforce_tenant_quota_for_write(&token, &gw, tenant_target) {
+        if let Some(resp) = enforce_tenant_billing_for_write(
+            &token,
+            &gw,
+            tenant_target,
+            dataobj.objType.as_str() == Function::KEY,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+    }
+    if dataobj.objType.as_str() == Function::KEY {
+        if let Some(resp) = enforce_function_create_update_policy(&dataobj) {
             return Ok(resp);
         }
     }
@@ -4979,7 +5186,19 @@ async fn UpdateObj(
         dataobj.tenant.as_str()
     };
     if GATEWAY_CONFIG.enforceBilling {
-        if let Some(resp) = enforce_tenant_quota_for_write(&token, &gw, tenant_target) {
+        if let Some(resp) = enforce_tenant_billing_for_write(
+            &token,
+            &gw,
+            tenant_target,
+            dataobj.objType.as_str() == Function::KEY,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+    }
+    if dataobj.objType.as_str() == Function::KEY {
+        if let Some(resp) = enforce_function_create_update_policy(&dataobj) {
             return Ok(resp);
         }
     }
