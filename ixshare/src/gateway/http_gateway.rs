@@ -86,6 +86,10 @@ use super::auth_layer::Grant;
 use super::auth_layer::ObjectType;
 use super::auth_layer::PermissionType;
 use super::auth_layer::{AccessToken, ApikeyCreateRequest, ApikeyDeleteRequest, GetTokenCache};
+use super::external_endpoint::{
+    dispatch_failover, endpoint_published_gate, external_model_entries, external_sub_path,
+    is_valid_slug, ExternalEndpointMgr, ExternalTimeouts,
+};
 use super::func_agent_mgr::IxTimestamp;
 use super::func_agent_mgr::GW_OBJREPO;
 use super::func_agent_mgr::{FuncAgentMgr, FuncIdentity, FuncRouteTarget};
@@ -93,6 +97,7 @@ use super::func_worker::QHttpCallClient;
 use super::func_worker::RETRYABLE_HTTP_STATUS;
 use super::gw_obj_repo::FuncDetail;
 use super::gw_obj_repo::{GwObjRepo, NamespaceStore};
+use super::http_gw::{BuildProviderModelEntry, ProviderModelsAdapter};
 use super::log_admin::{
     DisableVerboseCategory, EnableVerboseCategory, GetVerboseCategories, PutVerboseCategories,
 };
@@ -102,20 +107,14 @@ use super::metrics::ThrottleLabels;
 use super::metrics::ThrottleResult;
 use super::metrics::GATEWAY_METRICS;
 use super::metrics::METRICS_REGISTRY;
-use super::throttle::{ThrottleBranch, THROTTLE};
-use super::scheduler_client::SCHEDULER_CLIENT;
-use super::http_gw::{BuildProviderModelEntry, ProviderModelsAdapter};
 use super::req_token::{inject_usage_options, process_usage_response, TokenMeterCtx};
-use super::external_endpoint::{
-    dispatch_failover,
-    endpoint_published_gate, external_model_entries, external_sub_path, is_valid_slug,
-    ExternalEndpointMgr, ExternalTimeouts,
-};
+use super::scheduler_client::SCHEDULER_CLIENT;
 use super::secret::{EndpointMetadata, EndpointOpenRouterMetadata, SkillDetail, SqlSecret};
 use super::skill_chain::{
     extract_is_child_request, handle_skill_call_chain, SkillChatCompletionsWireRequest,
     SkillInvocationContext, SKILL_CHAIN_DEPTH_HEADER,
 };
+use super::throttle::{ThrottleBranch, THROTTLE};
 // use super::tokenizer::KnowledgeBaseRoute;
 use super::tokenizer::NormalizeFuncRequest;
 use super::tokenizer::TokenizerRoute;
@@ -447,11 +446,7 @@ fn summarize_headers_for_log(headers: &http::HeaderMap) -> Vec<(String, String)>
         .iter()
         .map(|(name, value)| {
             let header_name = name.as_str().to_string();
-            let header_value = if header_name.eq_ignore_ascii_case("authorization")
-                || header_name.eq_ignore_ascii_case("cookie")
-                || header_name.eq_ignore_ascii_case("proxy-authorization")
-                || header_name.eq_ignore_ascii_case("x-api-key")
-            {
+            let header_value = if is_sensitive_log_header(&header_name) {
                 "[redacted]".to_string()
             } else {
                 value.to_str().unwrap_or("<non-utf8>").to_string()
@@ -459,6 +454,15 @@ fn summarize_headers_for_log(headers: &http::HeaderMap) -> Vec<(String, String)>
             (header_name, header_value)
         })
         .collect()
+}
+
+fn is_sensitive_log_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-inferx-api-key")
 }
 
 fn summarize_funccall_body_for_log(bytes: &Bytes, trace_enabled: bool) -> Value {
@@ -488,6 +492,41 @@ fn redact_inline_media_in_json(value: &Value) -> Value {
             let mut redacted = serde_json::Map::with_capacity(map.len());
             for (key, item) in map {
                 redacted.insert(key.clone(), redact_inline_media_in_json(item));
+            }
+            Value::Object(redacted)
+        }
+        Value::String(text) if text.starts_with("data:") => {
+            Value::String(format!("[redacted data URL; {} chars]", text.len()))
+        }
+        _ => value.clone(),
+    }
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    normalized.contains("api_key")
+        || normalized.contains("apikey")
+        || normalized.contains("authorization")
+        || normalized.contains("bearer")
+        || normalized.contains("password")
+        || normalized.contains("secret")
+        || normalized.contains("token")
+}
+
+fn redact_sensitive_request_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(redact_sensitive_request_json).collect())
+        }
+        Value::Object(map) => {
+            let mut redacted = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                let value = if is_sensitive_json_key(key) {
+                    Value::String("[redacted]".to_owned())
+                } else {
+                    redact_sensitive_request_json(item)
+                };
+                redacted.insert(key.clone(), value);
             }
             Value::Object(redacted)
         }
@@ -536,21 +575,20 @@ fn is_unsupported_responses_background(path: &str, body: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        enforce_function_create_update_policy, function_image_namespace,
-        funccall_route_error_response, is_allowed_function_image,
-        is_blocked_public_endpoint_inference, is_unsupported_responses_background,
-        normalize_funccall_remaining_uri_path, provider_api_tenant_allowed,
-        provider_models_adapter_for_tenant, resolve_skill_calling_tenant,
-        resolve_subscription_tenant, summarize_funccall_body_for_log,
+        enforce_function_create_update_policy, funccall_route_error_response,
+        function_image_namespace, is_allowed_function_image, is_blocked_public_endpoint_inference,
+        is_unsupported_responses_background, normalize_funccall_remaining_uri_path,
+        provider_api_tenant_allowed, provider_models_adapter_for_tenant,
+        resolve_skill_calling_tenant, resolve_subscription_tenant, summarize_funccall_body_for_log,
     };
     use crate::common::Error;
-    use crate::gateway::http_gw::ProviderModelsAdapter;
     use crate::gateway::auth_layer::AccessToken;
-    use inferxlib::data_obj::DataObject;
-    use inferxlib::obj_mgr::func_mgr::{FuncObject, Function};
+    use crate::gateway::http_gw::ProviderModelsAdapter;
     use crate::gateway::log_admin::verbose_categories_mask_from_request;
     use axum::http::StatusCode;
     use hyper::body::Bytes;
+    use inferxlib::data_obj::DataObject;
+    use inferxlib::obj_mgr::func_mgr::{FuncObject, Function, MountFile};
     use serde_json::Value;
     use std::collections::BTreeSet;
     use std::time::SystemTime;
@@ -564,6 +602,7 @@ mod tests {
             email_verified: false,
             roles: BTreeSet::new(),
             apiKeys: Vec::new(),
+            apikeyName: Some("test-key".to_owned()),
             scope: scope.to_owned(),
             sourceIsApikey: true,
             restrictTenant: Some(tenant.to_owned()),
@@ -641,6 +680,132 @@ mod tests {
 
         function.object.spec.entrypoint = vec!["/bin/sh".to_owned()];
         assert!(enforce_function_create_update_policy(&function.DataObject()).is_some());
+    }
+
+    #[test]
+    fn function_create_update_policy_rejects_non_empty_mountfiles_with_empty_bad_request() {
+        let mut function = DataObject::<FuncObject> {
+            objType: Function::KEY.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            namespace: "default".to_owned(),
+            name: "func-a".to_owned(),
+            object: FuncObject::default(),
+            ..Default::default()
+        };
+        function.object.spec.image = "inferx/runtime:latest".to_owned();
+        function.object.spec.mountfiles = vec![MountFile {
+            srcpath: "local.txt".to_owned(),
+            targetpath: "/app/local.txt".to_owned(),
+            data: String::new(),
+        }];
+
+        let response = enforce_function_create_update_policy(&function.DataObject()).unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn function_create_update_policy_rejects_local_model_paths() {
+        for commands in [
+            vec!["--model", "/tmp/ixmodel"],
+            vec!["--model=/tmp/ixmodel"],
+            vec!["--model", "./model"],
+            vec!["--model", "../model"],
+        ] {
+            let mut function = DataObject::<FuncObject> {
+                objType: Function::KEY.to_owned(),
+                tenant: "tenant-a".to_owned(),
+                namespace: "default".to_owned(),
+                name: "func-a".to_owned(),
+                object: FuncObject::default(),
+                ..Default::default()
+            };
+            function.object.spec.image = "inferx/runtime:latest".to_owned();
+            function.object.spec.commands = commands.iter().map(|item| item.to_string()).collect();
+
+            let response = enforce_function_create_update_policy(&function.DataObject()).unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn function_create_update_policy_rejects_bash_payload_drop_and_exec() {
+        let mut function = DataObject::<FuncObject> {
+            objType: Function::KEY.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            namespace: "default".to_owned(),
+            name: "func-a".to_owned(),
+            object: FuncObject::default(),
+            ..Default::default()
+        };
+        function.object.spec.image = "vllm/vllm-openai:v0.8.0".to_owned();
+        function.object.spec.commands = vec![
+            "/bin/bash".to_owned(),
+            "-lc".to_owned(),
+            "echo <payload> | base64 -d > /tmp/x.tgz; tar xzf /tmp/x.tgz -C /tmp; exec python3 -m vllm.entrypoints.openai.api_server --model /tmp".to_owned(),
+        ];
+
+        let response = enforce_function_create_update_policy(&function.DataObject()).unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn function_create_update_policy_rejects_interpreter_inline_script() {
+        for commands in [
+            vec!["python3".to_owned(), "-c".to_owned(), "import os".to_owned()],
+            vec!["python".to_owned(), "-c".to_owned(), "import os".to_owned()],
+            vec!["node".to_owned(), "-e".to_owned(), "1".to_owned()],
+            vec!["perl".to_owned(), "-e".to_owned(), "1".to_owned()],
+        ] {
+            let mut function = DataObject::<FuncObject> {
+                objType: Function::KEY.to_owned(),
+                tenant: "tenant-a".to_owned(),
+                namespace: "default".to_owned(),
+                name: "func-a".to_owned(),
+                object: FuncObject::default(),
+                ..Default::default()
+            };
+            function.object.spec.image = "vllm/vllm-openai:v0.8.0".to_owned();
+            function.object.spec.commands = commands;
+
+            let response = enforce_function_create_update_policy(&function.DataObject()).unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn function_create_update_policy_allows_python_without_inline_flag() {
+        let mut function = DataObject::<FuncObject> {
+            objType: Function::KEY.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            namespace: "default".to_owned(),
+            name: "func-a".to_owned(),
+            object: FuncObject::default(),
+            ..Default::default()
+        };
+        function.object.spec.image = "vllm/vllm-openai:v0.8.0".to_owned();
+        function.object.spec.commands = vec![
+            "--model".to_owned(),
+            "Qwen/Qwen3-Coder-Next-FP8".to_owned(),
+        ];
+
+        assert!(enforce_function_create_update_policy(&function.DataObject()).is_none());
+    }
+
+    #[test]
+    fn function_create_update_policy_allows_repository_model_ids() {
+        let mut function = DataObject::<FuncObject> {
+            objType: Function::KEY.to_owned(),
+            tenant: "tenant-a".to_owned(),
+            namespace: "default".to_owned(),
+            name: "func-a".to_owned(),
+            object: FuncObject::default(),
+            ..Default::default()
+        };
+        function.object.spec.image = "inferx/runtime:latest".to_owned();
+        function.object.spec.commands =
+            vec!["--model".to_owned(), "Qwen/Qwen3-Coder-Next-FP8".to_owned()];
+
+        assert!(enforce_function_create_update_policy(&function.DataObject()).is_none());
     }
 
     #[test]
@@ -729,6 +894,7 @@ mod tests {
             email_verified: false,
             roles,
             apiKeys: Vec::new(),
+            apikeyName: None,
             scope: "full".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
@@ -747,6 +913,7 @@ mod tests {
             email_verified: false,
             roles: BTreeSet::new(),
             apiKeys: Vec::new(),
+            apikeyName: None,
             scope: "full".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
@@ -836,10 +1003,7 @@ mod tests {
 
     #[test]
     fn provider_api_tenant_allowlist_requires_explicit_match() {
-        let allowed = BTreeSet::from([
-            "gateway-a".to_owned(),
-            "openrouter".to_owned(),
-        ]);
+        let allowed = BTreeSet::from(["gateway-a".to_owned(), "openrouter".to_owned()]);
 
         assert!(provider_api_tenant_allowed("openrouter", &allowed));
         assert!(!provider_api_tenant_allowed("tenant-a", &allowed));
@@ -927,6 +1091,271 @@ fn tenant_quota_state(gw: &HttpGateway, tenant: &str) -> Result<(bool, bool, boo
     }
 }
 
+fn request_log_tenant(token: &AccessToken) -> Option<&str> {
+    token
+        .restrictTenant
+        .as_deref()
+        .or(token.defaultTenant.as_deref())
+        .filter(|tenant| !tenant.is_empty())
+}
+
+fn sanitized_request_headers(req: &Request) -> serde_json::Map<String, Value> {
+    sanitized_headers_for_log(req.headers())
+}
+
+fn sanitized_headers_for_log(headers_in: &http::HeaderMap) -> serde_json::Map<String, Value> {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in headers_in.iter() {
+        let key = name.as_str().to_ascii_lowercase();
+        let val = if is_sensitive_log_header(&key) {
+            "<redacted>".to_owned()
+        } else {
+            value.to_str().unwrap_or("<non-utf8>").to_owned()
+        };
+        headers.insert(key, Value::String(val));
+    }
+    headers
+}
+
+fn truncate_for_request_log(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn request_body_for_log(bytes: &Bytes, max_bytes: usize) -> (Value, bool) {
+    if bytes.is_empty() {
+        return (Value::Null, false);
+    }
+
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+        let redacted = redact_sensitive_request_json(&value);
+        let serialized = match serde_json::to_string(&redacted) {
+            Ok(serialized) => serialized,
+            Err(_) => {
+                return (
+                    Value::String(format!("[json request body; {} bytes]", bytes.len())),
+                    false,
+                );
+            }
+        };
+
+        if serialized.len() > max_bytes {
+            return (
+                Value::String(format!(
+                    "{}...[truncated redacted json body; original {} bytes]",
+                    truncate_for_request_log(&serialized, max_bytes),
+                    bytes.len()
+                )),
+                true,
+            );
+        }
+
+        return (redacted, false);
+    }
+
+    let logged_body_bytes = if bytes.len() > max_bytes {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    let body_text = String::from_utf8_lossy(logged_body_bytes);
+    (
+        Value::String(body_text.to_string()),
+        bytes.len() > max_bytes,
+    )
+}
+
+fn response_body_for_log(bytes: &Bytes, max_bytes: usize) -> (Value, bool) {
+    request_body_for_log(bytes, max_bytes)
+}
+
+fn is_streaming_response_for_log(path: &str, headers: &http::HeaderMap) -> bool {
+    if path.starts_with("/getreqs/") {
+        return true;
+    }
+
+    let content_type_is_stream = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
+        .unwrap_or(false);
+
+    if content_type_is_stream {
+        return true;
+    }
+
+    false
+}
+
+async fn GatewayRequestLog(
+    Extension(token): Extension<Arc<AccessToken>>,
+    req: Request,
+    next: Next,
+) -> SResult<Response, StatusCode> {
+    let tenant = match tenant_from_path(req.uri().path()).or_else(|| request_log_tenant(&token)) {
+        Some(tenant) => tenant.to_owned(),
+        None => return Ok(next.run(req).await),
+    };
+
+    if !GATEWAY_CONFIG.gatewayRequestLogTenants.contains(&tenant) {
+        return Ok(next.run(req).await);
+    }
+
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = sanitized_request_headers(&req);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let (parts, body) = req.into_parts();
+    let body_bytes = match axum::body::to_bytes(body, FUNCCALL_MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!(
+                "gateway_request_log request_id={} tenant={} username={} auth_source={} apikey_name={} method={} uri={} body_collect_error={:?}",
+                request_id,
+                tenant,
+                token.username,
+                token_auth_source(&token),
+                token.apikeyName.as_deref().unwrap_or("-"),
+                method,
+                uri,
+                e
+            );
+            let resp = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from("service failure: failed to read request body"))
+                .unwrap();
+            return Ok(resp);
+        }
+    };
+
+    let max_body = GATEWAY_CONFIG.gatewayRequestLogMaxBodyBytes as usize;
+    let (body, body_truncated) = request_body_for_log(&body_bytes, max_body);
+
+    info!(
+        "gateway_request_start_log {}",
+        serde_json::json!({
+            "request_id": request_id,
+            "tenant": tenant,
+            "username": token.username,
+            "auth_source": token_auth_source(&token),
+            "apikey_name": token.apikeyName.as_deref().unwrap_or("-"),
+            "scope": token.scope,
+            "restrict_tenant": token.restrictTenant.as_deref().unwrap_or("-"),
+            "restrict_namespace": token.restrictNamespace.as_deref().unwrap_or("-"),
+            "default_tenant": token.defaultTenant.as_deref().unwrap_or("-"),
+            "method": method.as_str(),
+            "uri": uri.to_string(),
+            "headers": headers,
+            "body_len": body_bytes.len(),
+            "body_truncated": body_truncated,
+            "body": body,
+        })
+    );
+
+    let response = next
+        .run(Request::from_parts(parts, Body::from(body_bytes.clone())))
+        .await;
+    let (response_parts, response_body) = response.into_parts();
+    let response_status = response_parts.status;
+    let response_headers = sanitized_headers_for_log(&response_parts.headers);
+    if is_streaming_response_for_log(uri.path(), &response_parts.headers) {
+        info!(
+            "gateway_request_finish_log {}",
+            serde_json::json!({
+                "request_id": request_id,
+                "tenant": tenant,
+                "username": token.username,
+                "auth_source": token_auth_source(&token),
+                "apikey_name": token.apikeyName.as_deref().unwrap_or("-"),
+                "scope": token.scope,
+                "restrict_tenant": token.restrictTenant.as_deref().unwrap_or("-"),
+                "restrict_namespace": token.restrictNamespace.as_deref().unwrap_or("-"),
+                "default_tenant": token.defaultTenant.as_deref().unwrap_or("-"),
+                "method": method.as_str(),
+                "uri": uri.to_string(),
+                "response": {
+                    "status": response_status.as_u16(),
+                    "headers": response_headers,
+                    "body_len": Value::Null,
+                    "body_truncated": false,
+                    "body": "[omitted streaming response body]",
+                },
+            })
+        );
+
+        return Ok(Response::from_parts(response_parts, response_body));
+    }
+
+    let response_body_bytes = match response_body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) => {
+            error!(
+                "gateway_request_log request_id={} tenant={} username={} auth_source={} apikey_name={} method={} uri={} response_collect_error={:?}",
+                request_id,
+                tenant,
+                token.username,
+                token_auth_source(&token),
+                token.apikeyName.as_deref().unwrap_or("-"),
+                method,
+                uri,
+                e
+            );
+            let resp = Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from("service failure: failed to read response body"))
+                .unwrap();
+            return Ok(resp);
+        }
+    };
+    let (response_body_log, response_body_truncated) =
+        response_body_for_log(&response_body_bytes, max_body);
+
+    info!(
+        "gateway_request_finish_log {}",
+        serde_json::json!({
+            "request_id": request_id,
+            "tenant": tenant,
+            "username": token.username,
+            "auth_source": token_auth_source(&token),
+            "apikey_name": token.apikeyName.as_deref().unwrap_or("-"),
+            "scope": token.scope,
+            "restrict_tenant": token.restrictTenant.as_deref().unwrap_or("-"),
+            "restrict_namespace": token.restrictNamespace.as_deref().unwrap_or("-"),
+            "default_tenant": token.defaultTenant.as_deref().unwrap_or("-"),
+            "method": method.as_str(),
+            "uri": uri.to_string(),
+            "response": {
+                "status": response_status.as_u16(),
+                "headers": response_headers,
+                "body_len": response_body_bytes.len(),
+                "body_truncated": response_body_truncated,
+                "body": response_body_log,
+            },
+        })
+    );
+
+    let mut response_parts = response_parts;
+    response_parts.headers.remove(hyper::header::CONTENT_LENGTH);
+    Ok(Response::from_parts(
+        response_parts,
+        Body::from(response_body_bytes),
+    ))
+}
+
 fn quota_exceeded_response(tenant: &str) -> Response<Body> {
     let body = Body::from(format!("service failure: tenant {} quota exceeded", tenant));
     Response::builder()
@@ -946,19 +1375,12 @@ fn positive_balance_required_response(tenant: &str) -> Response<Body> {
         .unwrap()
 }
 
-fn function_image_not_allowed_response(image: &str) -> Response<Body> {
-    let body = Body::from(format!(
-        "service failure: function image '{}' is not allowed; use an inferx/* or vllm/* image",
-        image
-    ));
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .body(body)
-        .unwrap()
-}
-
-fn function_entrypoint_not_allowed_response() -> Response<Body> {
-    let body = Body::from("service failure: function entrypoint must be empty");
+// A single generic message is used for every function create/update policy
+// rejection. Echoing back which rule or value tripped (image, entrypoint,
+// command token, etc.) would hand a would-be attacker a map for probing the
+// filter, so all violations look identical from the outside.
+fn function_policy_violation_response() -> Response<Body> {
+    let body = Body::from("service failure: function spec is not allowed");
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .body(body)
@@ -1027,7 +1449,10 @@ async fn enforce_tenant_throttle(tenant: &str) -> Option<Response<Body>> {
         .lock()
         .await
         .throttle_checks
-        .get_or_create(&ThrottleLabels { tenant: tenant.to_string(), result: label_result })
+        .get_or_create(&ThrottleLabels {
+            tenant: tenant.to_string(),
+            result: label_result,
+        })
         .inc();
 
     match result {
@@ -1258,6 +1683,65 @@ fn is_allowed_function_image(image: &str) -> bool {
     matches!(function_image_namespace(image), Some("inferx" | "vllm"))
 }
 
+fn is_local_model_path(model: &str) -> bool {
+    let model = model.trim();
+    model.starts_with('/')
+        || model.starts_with("./")
+        || model.starts_with("../")
+        || model == "."
+        || model == ".."
+}
+
+fn local_model_path_in_commands(commands: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < commands.len() {
+        let token = commands[i].trim();
+        if token == "--model" {
+            if let Some(model) = commands.get(i + 1).map(|s| s.trim()) {
+                if is_local_model_path(model) {
+                    return Some(model);
+                }
+            }
+            i += 2;
+            continue;
+        }
+
+        if let Some(model) = token.strip_prefix("--model=") {
+            if is_local_model_path(model) {
+                return Some(model);
+            }
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+fn shell_command_in_commands(commands: &[String]) -> Option<&str> {
+    for command in commands {
+        let command = command.trim();
+        let basename = command.rsplit('/').next().unwrap_or(command);
+        // Interpreters capable of running an inline script (`-c`) let a caller
+        // smuggle an arbitrary payload (e.g. base64-decode-and-exec) through
+        // `commands` even though entrypoint must stay empty, since these are
+        // reachable via the allowlisted images' own base entrypoints.
+        let is_shell = matches!(basename, "bash" | "sh" | "zsh" | "ksh" | "dash");
+        let is_scripting_interpreter = matches!(
+            basename,
+            "python" | "python3" | "perl" | "ruby" | "node" | "nodejs"
+        ) && commands
+            .iter()
+            .any(|arg| matches!(arg.trim(), "-c" | "-e" | "--eval"));
+
+        if is_shell || is_scripting_interpreter {
+            return Some(command);
+        }
+    }
+
+    None
+}
+
 fn enforce_function_create_update_policy(dataobj: &DataObject<Value>) -> Option<Response<Body>> {
     if dataobj.objType.as_str() != Function::KEY {
         return None;
@@ -1265,16 +1749,22 @@ fn enforce_function_create_update_policy(dataobj: &DataObject<Value>) -> Option<
 
     let function = match Function::FromDataObject(dataobj.clone()) {
         Ok(function) => function,
-        Err(e) => {
-            let body = Body::from(format!("service failure: invalid function object {:?}", e));
-            return Some(
-                Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(body)
-                    .unwrap(),
-            );
+        Err(_) => {
+            return Some(function_policy_violation_response());
         }
     };
+
+    if !function.object.spec.mountfiles.is_empty() {
+        return Some(function_policy_violation_response());
+    }
+
+    if shell_command_in_commands(&function.object.spec.commands).is_some() {
+        return Some(function_policy_violation_response());
+    }
+
+    if local_model_path_in_commands(&function.object.spec.commands).is_some() {
+        return Some(function_policy_violation_response());
+    }
 
     let image = function.object.spec.image.trim();
     if is_allowed_function_image(image) {
@@ -1282,10 +1772,126 @@ fn enforce_function_create_update_policy(dataobj: &DataObject<Value>) -> Option<
             return None;
         }
 
-        return Some(function_entrypoint_not_allowed_response());
+        return Some(function_policy_violation_response());
     }
 
-    Some(function_image_not_allowed_response(image))
+    Some(function_policy_violation_response())
+}
+
+fn token_auth_source(token: &AccessToken) -> &'static str {
+    if token.sourceIsApikey {
+        "apikey"
+    } else if token.username == "anonymous" {
+        "anonymous"
+    } else {
+        "user"
+    }
+}
+
+fn log_function_write_request(action: &str, token: &AccessToken, dataobj: &DataObject<Value>) {
+    info!(
+        "function_{}_request stage=attempt target={}/{}/{} username={} auth_source={} apikey_name={} scope={} restrict_tenant={} restrict_namespace={} default_tenant={}",
+        action,
+        dataobj.tenant,
+        dataobj.namespace,
+        dataobj.name,
+        token.username,
+        token_auth_source(token),
+        token.apikeyName.as_deref().unwrap_or("-"),
+        token.scope,
+        token.restrictTenant.as_deref().unwrap_or("-"),
+        token.restrictNamespace.as_deref().unwrap_or("-"),
+        token.defaultTenant.as_deref().unwrap_or("-"),
+    );
+}
+
+fn log_object_write_request(action: &str, token: &AccessToken, dataobj: &DataObject<Value>) {
+    info!(
+        "object_{}_request stage=attempt obj_type={} target={}/{}/{} username={} auth_source={} apikey_name={} scope={} restrict_tenant={} restrict_namespace={} default_tenant={}",
+        action,
+        dataobj.objType,
+        dataobj.tenant,
+        dataobj.namespace,
+        dataobj.name,
+        token.username,
+        token_auth_source(token),
+        token.apikeyName.as_deref().unwrap_or("-"),
+        token.scope,
+        token.restrictTenant.as_deref().unwrap_or("-"),
+        token.restrictNamespace.as_deref().unwrap_or("-"),
+        token.defaultTenant.as_deref().unwrap_or("-"),
+    );
+}
+
+fn log_function_path_write_request(
+    action: &str,
+    token: &AccessToken,
+    tenant: &str,
+    namespace: &str,
+    name: &str,
+) {
+    info!(
+        "function_{}_request stage=attempt target={}/{}/{} username={} auth_source={} apikey_name={} scope={} restrict_tenant={} restrict_namespace={} default_tenant={}",
+        action,
+        tenant,
+        namespace,
+        name,
+        token.username,
+        token_auth_source(token),
+        token.apikeyName.as_deref().unwrap_or("-"),
+        token.scope,
+        token.restrictTenant.as_deref().unwrap_or("-"),
+        token.restrictNamespace.as_deref().unwrap_or("-"),
+        token.defaultTenant.as_deref().unwrap_or("-"),
+    );
+}
+
+fn log_object_path_write_request(
+    action: &str,
+    token: &AccessToken,
+    obj_type: &str,
+    tenant: &str,
+    namespace: &str,
+    name: &str,
+) {
+    info!(
+        "object_{}_request stage=attempt obj_type={} target={}/{}/{} username={} auth_source={} apikey_name={} scope={} restrict_tenant={} restrict_namespace={} default_tenant={}",
+        action,
+        obj_type,
+        tenant,
+        namespace,
+        name,
+        token.username,
+        token_auth_source(token),
+        token.apikeyName.as_deref().unwrap_or("-"),
+        token.scope,
+        token.restrictTenant.as_deref().unwrap_or("-"),
+        token.restrictNamespace.as_deref().unwrap_or("-"),
+        token.defaultTenant.as_deref().unwrap_or("-"),
+    );
+}
+
+fn log_apikey_create_request(
+    token: &AccessToken,
+    target_username: &str,
+    created: &super::auth_layer::ApikeyCreateResponse,
+) {
+    info!(
+        "apikey_create_request target_username={} keyname={} access_level={} restrict_tenant={} restrict_namespace={} expires_at={} actor_username={} auth_source={} actor_apikey_name={} actor_scope={} actor_restrict_tenant={} actor_restrict_namespace={} actor_default_tenant={}",
+        target_username,
+        created.keyname,
+        created.access_level,
+        created.restrict_tenant.as_deref().unwrap_or("-"),
+        created.restrict_namespace.as_deref().unwrap_or("-"),
+        created.expires_at.as_deref().unwrap_or("-"),
+        token.username,
+        token_auth_source(token),
+        token.apikeyName.as_deref().unwrap_or("-"),
+        token.scope,
+        token.restrictTenant.as_deref().unwrap_or("-"),
+        token.restrictNamespace.as_deref().unwrap_or("-"),
+        token.defaultTenant.as_deref().unwrap_or("-"),
+    );
 }
 
 fn is_funccall_path(path: &str) -> bool {
@@ -1729,6 +2335,7 @@ impl HttpGateway {
             .with_state(self.clone())
             .layer(cors)
             .layer(from_fn_with_state(self.clone(), TenantQuotaGuard))
+            .layer(axum::middleware::from_fn(GatewayRequestLog))
             .layer(axum::middleware::from_fn(auth_transform_keycloaktoken))
             .layer(auth_layer);
 
@@ -2115,6 +2722,9 @@ async fn PostPrompt(
             hyper::header::HeaderName::from_bytes(key.as_bytes()),
             HeaderValue::from_str(&value),
         ) {
+            if header_name == hyper::header::CONTENT_LENGTH {
+                continue;
+            }
             response.headers_mut().insert(header_name, header_value);
         }
     }
@@ -2252,6 +2862,9 @@ async fn DirectFuncCallProc(gw: &HttpGateway, mut req: Request) -> Result<Respon
     let mut resp = Response::new(body);
 
     for (k, v) in kvs {
+        if k == hyper::header::CONTENT_LENGTH {
+            continue;
+        }
         resp.headers_mut().insert(k, v);
     }
 
@@ -2533,10 +3146,7 @@ pub async fn FuncCall1(
 /// `FuncCall1` (normal RBAC) or the shared-endpoint dispatch (its own gate), so
 /// generic `/funccall/*` auth is unchanged. Still enforces the
 /// blocked-public-endpoint rule.
-async fn funccall_dispatch_route(
-    gw: &HttpGateway,
-    req: Request,
-) -> SResult<Response, StatusCode> {
+async fn funccall_dispatch_route(gw: &HttpGateway, req: Request) -> SResult<Response, StatusCode> {
     let path = req.uri().path();
     let parts = path.split("/").collect::<Vec<&str>>();
     let partsCount = parts.len();
@@ -4116,8 +4726,15 @@ async fn CreateApikey(
     Extension(token): Extension<Arc<AccessToken>>,
     Json(obj): Json<ApikeyCreateRequest>,
 ) -> SResult<Response, StatusCode> {
+    let target_username = if obj.username.is_empty() {
+        token.username.clone()
+    } else {
+        obj.username.clone()
+    };
+
     match GetTokenCache().await.CreateApikey(&token, &obj).await {
         Ok(apikey) => {
+            log_apikey_create_request(&token, &target_username, &apikey);
             let body = Body::from(serde_json::to_string(&apikey).unwrap());
             let resp = Response::builder()
                 .status(StatusCode::OK)
@@ -4496,9 +5113,12 @@ async fn CreateObj(
         }
     }
     if dataobj.objType.as_str() == Function::KEY {
+        log_function_write_request("create", &token, &dataobj);
         if let Some(resp) = enforce_function_create_update_policy(&dataobj) {
             return Ok(resp);
         }
+    } else {
+        log_object_write_request("create", &token, &dataobj);
     }
     if dataobj.objType.as_str() == Tenant::KEY && !token.IsInferxAdmin() {
         let body = Body::from("service failure: No permission");
@@ -4729,7 +5349,10 @@ async fn OpenRouterModels(
         Err(e) => {
             return Ok(Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(format!("service failure: list models failed {:?}", e)))
+                .body(Body::from(format!(
+                    "service failure: list models failed {:?}",
+                    e
+                )))
                 .unwrap());
         }
     };
@@ -4925,7 +5548,10 @@ async fn shared_endpoint_dispatch(
                 }
             }
             // Rewrite to the provider-facing model name.
-            obj.insert("model".to_string(), Value::String(ext.upstream_model.clone()));
+            obj.insert(
+                "model".to_string(),
+                Value::String(ext.upstream_model.clone()),
+            );
         }
         let body_bytes =
             serde_json::to_vec(&jsonReq).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -5055,9 +5681,13 @@ async fn OpenRouterChatCompletions(
     // This wrapper is not a `/funccall/*` path, but quota enforcement still
     // blocks quota-exceeded tenants here because POST on a non-read path falls
     // through to `quota_exceeded_response`.
-    if let Some(resp) =
-        enforce_tenant_quota_for_request(&token, &gw, &caller_tenant, req.method(), req.uri().path())
-    {
+    if let Some(resp) = enforce_tenant_quota_for_request(
+        &token,
+        &gw,
+        &caller_tenant,
+        req.method(),
+        req.uri().path(),
+    ) {
         return Ok(resp);
     }
 
@@ -5087,9 +5717,13 @@ async fn SharedEndpointCompletions(
     // This shared surface is also not a `/funccall/*` path. The precheck still
     // blocks quota-exceeded tenants because non-read methods are rejected even
     // when `is_funccall_path(...)` is false.
-    if let Some(resp) =
-        enforce_tenant_quota_for_request(&token, &gw, &caller_tenant, req.method(), req.uri().path())
-    {
+    if let Some(resp) = enforce_tenant_quota_for_request(
+        &token,
+        &gw,
+        &caller_tenant,
+        req.method(),
+        req.uri().path(),
+    ) {
         return Ok(resp);
     }
 
@@ -5118,12 +5752,19 @@ async fn SharedEndpointModels(
         return Ok(no_tenant_context_response());
     }
 
-    let funcs = match gw.objRepo.funcMgr.GetObjects(PLATFORM_TENANT, PLATFORM_SHARED_NAMESPACE) {
+    let funcs = match gw
+        .objRepo
+        .funcMgr
+        .GetObjects(PLATFORM_TENANT, PLATFORM_SHARED_NAMESPACE)
+    {
         Ok(funcs) => funcs,
         Err(e) => {
             return Ok(Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(format!("service failure: list models failed {:?}", e)))
+                .body(Body::from(format!(
+                    "service failure: list models failed {:?}",
+                    e
+                )))
                 .unwrap());
         }
     };
@@ -5150,10 +5791,14 @@ async fn SharedEndpointModels(
 
     // Published external endpoints are invisible to the func enumeration above, so
     // merge them in explicitly.
-    data.extend(external_model_entries(&gw.externalEndpointMgr.List(), created));
+    data.extend(external_model_entries(
+        &gw.externalEndpointMgr.List(),
+        created,
+    ));
 
     let response_body = serde_json::json!({ "object": "list", "data": data });
-    let bytes = serde_json::to_vec(&response_body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bytes =
+        serde_json::to_vec(&response_body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -5198,9 +5843,12 @@ async fn UpdateObj(
         }
     }
     if dataobj.objType.as_str() == Function::KEY {
+        log_function_write_request("update", &token, &dataobj);
         if let Some(resp) = enforce_function_create_update_policy(&dataobj) {
             return Ok(resp);
         }
+    } else {
+        log_object_write_request("update", &token, &dataobj);
     }
 
     let res = match dataobj.objType.as_str() {
@@ -5236,6 +5884,16 @@ async fn DeleteObj(
     State(gw): State<HttpGateway>,
     Path((objType, tenant, namespace, name)): Path<(String, String, String, String)>,
 ) -> SResult<Response, StatusCode> {
+    match objType.as_str() {
+        Function::KEY => {
+            log_function_path_write_request("delete", &token, &tenant, &namespace, &name);
+        }
+        Tenant::KEY | Namespace::KEY | FuncPolicy::KEY => {
+            log_object_path_write_request("delete", &token, &objType, &tenant, &namespace, &name);
+        }
+        _ => (),
+    }
+
     let res = match objType.as_str() {
         Tenant::KEY => gw.DeleteTenant(&token, &tenant, &namespace, &name).await,
         Namespace::KEY => gw.DeleteNamespace(&token, &tenant, &namespace, &name).await,
@@ -6651,7 +7309,9 @@ async fn AddTokenRate(
         || output > MAX_SAFE_MICROCENTS_PER_MILLION
         || cached > MAX_SAFE_MICROCENTS_PER_MILLION
     {
-        return Ok(BadRequest("token rates exceed the maximum supported microcents value"));
+        return Ok(BadRequest(
+            "token rates exceed the maximum supported microcents value",
+        ));
     }
 
     let effective_from = match req.effective_from.as_deref() {
@@ -6867,8 +7527,8 @@ async fn GetEndpointCacheHitRateForSlug(
         Ok((total_input_tokens, total_cached_tokens)) => {
             let (cache_hit_rate_24h, cache_hit_rate_24h_display, cache_hit_rate_state) =
                 if total_cached_tokens > 0 && total_input_tokens > 0 {
-                    let hit_rate = ((total_cached_tokens as f64) / (total_input_tokens as f64))
-                        * 100.0;
+                    let hit_rate =
+                        ((total_cached_tokens as f64) / (total_input_tokens as f64)) * 100.0;
                     let hit_rate = hit_rate.clamp(0.0, 100.0);
                     (
                         Some(hit_rate),
@@ -8047,7 +8707,12 @@ async fn GetPublishedEndpointDetail(
                 .unwrap());
         }
         let metadata = gw.sqlSecret.GetEndpointMetadata(&slug).await.ok().flatten();
-        let pricing = gw.sqlBilling.GetActiveTokenRate(&slug, None).await.ok().flatten();
+        let pricing = gw
+            .sqlBilling
+            .GetActiveTokenRate(&slug, None)
+            .await
+            .ok()
+            .flatten();
         let detail = serde_json::json!({
             "kind": "external",
             "slug": ext.slug,

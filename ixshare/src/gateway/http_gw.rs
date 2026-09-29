@@ -8,9 +8,9 @@ use inferxlib::{
     data_obj::DataObject,
     obj_mgr::{
         func_mgr::{FuncStatus, Function},
-        funcstatus_mgr::{FunctionStatus, FunctionStatusDef},
-        funcpolicy_mgr::FuncPolicy,
+        funcpolicy_mgr::{FuncPolicy, FuncPolicySpec},
         funcsnapshot_mgr::FuncSnapshot,
+        funcstatus_mgr::{FunctionStatus, FunctionStatusDef},
         namespace_mgr::{Namespace, NamespaceObject},
         pod_mgr::FuncPod,
         tenant_mgr::{Tenant, TenantObject, SYSTEM_NAMESPACE, SYSTEM_TENANT},
@@ -79,6 +79,20 @@ fn kb_version_file_path(tenant: &str, namespace: &str, name: &str, version: i64)
 }
 
 impl HttpGateway {
+    fn RejectUserNvidiaReplica(policy: &FuncPolicySpec) -> Result<()> {
+        if policy.nvidiaReplica > 0 {
+            return Err(Error::CommonError(
+                "nvidia_replica is no longer supported; it must be 0".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn RejectFuncNvidiaReplica(&self, func: &Function) -> Result<()> {
+        Self::RejectUserNvidiaReplica(&self.objRepo.FuncPolicy(func))
+    }
+
     fn HasInferxTenantPolicyOverrides(policy: &crate::node_config::InferxTenantPolicy) -> bool {
         policy.quota_exempt.is_some()
             || policy.allowMemStandby.is_some()
@@ -263,7 +277,12 @@ impl HttpGateway {
         // it must have a price. Checked BEFORE any write so a rateless publish leaves
         // no partial side effects. The catalog publish form supplies the rate first,
         // so the normal path passes; this blocks only a rateless publish.
-        if self.sqlBilling.GetActiveTokenRate(slug, None).await?.is_none() {
+        if self
+            .sqlBilling
+            .GetActiveTokenRate(slug, None)
+            .await?
+            .is_none()
+        {
             return Err(Error::CommonError(format!(
                 "cannot publish endpoint {}: no token price set (set a token rate before publishing)",
                 slug
@@ -315,7 +334,11 @@ impl HttpGateway {
             }
 
             status.object.published = true;
-            match self.client.Update(&status.DataObject(), status.revision).await {
+            match self
+                .client
+                .Update(&status.DataObject(), status.revision)
+                .await
+            {
                 Ok(revision) => return Ok(revision),
                 Err(e) if attempts < 3 && IsCasConflictError(&e) => continue,
                 Err(e) => return Err(e),
@@ -323,11 +346,7 @@ impl HttpGateway {
         }
     }
 
-    pub async fn UnpublishEndpoint(
-        &self,
-        token: &Arc<AccessToken>,
-        slug: &str,
-    ) -> Result<i64> {
+    pub async fn UnpublishEndpoint(&self, token: &Arc<AccessToken>, slug: &str) -> Result<i64> {
         self.EnsurePlatformEndpointAdmin(token)?;
 
         // External endpoints have no funcstatus: flip their own published bit.
@@ -344,7 +363,11 @@ impl HttpGateway {
             let mut status = self.GetPlatformEndpointStatus(slug).await?;
 
             status.object.published = false;
-            match self.client.Update(&status.DataObject(), status.revision).await {
+            match self
+                .client
+                .Update(&status.DataObject(), status.revision)
+                .await
+            {
                 Ok(revision) => return Ok(revision),
                 Err(e) if attempts < 3 && IsCasConflictError(&e) => continue,
                 Err(e) => return Err(e),
@@ -1293,7 +1316,10 @@ impl HttpGateway {
             Err(Error::NewKeyExistsErr(_)) | Err(Error::Exist(_)) => {}
             Err(e) => return Err(e),
         }
-        match self.CreateOnboardNamespace(PLATFORM_TENANT, PLATFORM_SHARED_NAMESPACE).await {
+        match self
+            .CreateOnboardNamespace(PLATFORM_TENANT, PLATFORM_SHARED_NAMESPACE)
+            .await
+        {
             Ok(()) => {}
             Err(Error::NewKeyExistsErr(_)) | Err(Error::Exist(_)) => {}
             Err(e) => return Err(e),
@@ -1313,7 +1339,13 @@ impl HttpGateway {
             attempts += 1;
             let tenant_obj = self
                 .client
-                .Get(Tenant::KEY, SYSTEM_TENANT, SYSTEM_NAMESPACE, PLATFORM_TENANT, 0)
+                .Get(
+                    Tenant::KEY,
+                    SYSTEM_TENANT,
+                    SYSTEM_NAMESPACE,
+                    PLATFORM_TENANT,
+                    0,
+                )
                 .await?;
             let tenant_obj = match tenant_obj {
                 Some(obj) => obj,
@@ -1503,8 +1535,9 @@ impl HttpGateway {
             )));
         }
 
-        // Check permission - must be tenant admin
-        if !token.IsTenantAdmin(&tenant.name) {
+        // Tenant objects contain platform-controlled fields such as billing
+        // exemption and resource limits, so only InferX admins may update them.
+        if !token.IsInferxAdmin() {
             return Err(Error::NoPermission);
         }
 
@@ -1634,19 +1667,21 @@ impl HttpGateway {
             return Err(Error::NoPermission);
         }
 
+        self.RejectFuncNvidiaReplica(&func)?;
+
         let id = self.client.Uid().await?;
         func.object.spec.version = id;
         dataobj = func.DataObject();
 
-        let kb_paths =
-            if func.object.spec.SampleCallType() == inferxlib::obj_mgr::func_mgr::ApiType::KnowledgeBase
-            {
-                Some(Self::prepare_kb_stage_promotion(
-                    &tenant, &namespace, &func.name, id,
-                )?)
-            } else {
-                None
-            };
+        let kb_paths = if func.object.spec.SampleCallType()
+            == inferxlib::obj_mgr::func_mgr::ApiType::KnowledgeBase
+        {
+            Some(Self::prepare_kb_stage_promotion(
+                &tenant, &namespace, &func.name, id,
+            )?)
+        } else {
+            None
+        };
 
         match self.client.Create(&dataobj).await {
             Ok(version) => Ok(version),
@@ -1672,6 +1707,9 @@ impl HttpGateway {
             return Err(Error::NoPermission);
         }
 
+        let policy = FuncPolicy::FromDataObject(dataobj.clone())?;
+        Self::RejectUserNvidiaReplica(&policy.object)?;
+
         return self.client.Create(&dataobj).await;
     }
 
@@ -1689,12 +1727,17 @@ impl HttpGateway {
         let tenant = func.tenant.clone();
         let namespace = func.namespace.clone();
         let name = func.name.clone();
+        self.RejectFuncNvidiaReplica(&func)?;
+
         let existing = self
             .client
             .Get(Function::KEY, &tenant, &namespace, &name, 0)
             .await?
             .ok_or_else(|| {
-                Error::NotExist(format!("function {}/{}/{} does not exist", tenant, namespace, name))
+                Error::NotExist(format!(
+                    "function {}/{}/{} does not exist",
+                    tenant, namespace, name
+                ))
             })?
             .To::<inferxlib::obj_mgr::func_mgr::FuncObject>()?;
         let old_version = existing.object.spec.version;
@@ -1702,22 +1745,22 @@ impl HttpGateway {
         func.object.spec.version = id;
         func.object.status = FuncStatus::default();
         dataobj = func.DataObject();
-        let kb_promotion =
-            if func.object.spec.SampleCallType() == inferxlib::obj_mgr::func_mgr::ApiType::KnowledgeBase
-            {
-                let stage_file = kb_stage_file_path(&tenant, &namespace, &name);
-                if stage_file.exists() {
-                    let (stage_file, version_dir, version_file) =
-                        Self::prepare_kb_stage_promotion(&tenant, &namespace, &name, id)?;
-                    Some((false, stage_file, version_dir, version_file))
-                } else {
-                    let version_dir =
-                        Self::prepare_kb_version_copy(&tenant, &namespace, &name, old_version, id)?;
-                    Some((true, PathBuf::new(), version_dir, PathBuf::new()))
-                }
+        let kb_promotion = if func.object.spec.SampleCallType()
+            == inferxlib::obj_mgr::func_mgr::ApiType::KnowledgeBase
+        {
+            let stage_file = kb_stage_file_path(&tenant, &namespace, &name);
+            if stage_file.exists() {
+                let (stage_file, version_dir, version_file) =
+                    Self::prepare_kb_stage_promotion(&tenant, &namespace, &name, id)?;
+                Some((false, stage_file, version_dir, version_file))
             } else {
-                None
-            };
+                let version_dir =
+                    Self::prepare_kb_version_copy(&tenant, &namespace, &name, old_version, id)?;
+                Some((true, PathBuf::new(), version_dir, PathBuf::new()))
+            }
+        } else {
+            None
+        };
 
         match self.client.Update(&dataobj, 0).await {
             Ok(version) => Ok(version),
@@ -1746,6 +1789,9 @@ impl HttpGateway {
         if !token.IsNamespaceAdmin(&tenant, &namespace) {
             return Err(Error::NoPermission);
         }
+
+        let policy = FuncPolicy::FromDataObject(dataobj.clone())?;
+        Self::RejectUserNvidiaReplica(&policy.object)?;
 
         return self.client.Update(&dataobj, 0).await;
     }
@@ -2411,6 +2457,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_user_nvidia_replica_accepts_zero() {
+        let policy = FuncPolicySpec {
+            nvidiaReplica: 0,
+            ..Default::default()
+        };
+
+        assert!(HttpGateway::RejectUserNvidiaReplica(&policy).is_ok());
+    }
+
+    #[test]
+    fn reject_user_nvidia_replica_rejects_positive_value() {
+        let policy = FuncPolicySpec {
+            nvidiaReplica: 1,
+            ..Default::default()
+        };
+
+        assert!(HttpGateway::RejectUserNvidiaReplica(&policy).is_err());
+    }
+
+    #[test]
     fn apply_inferx_tenant_policy_updates_max_gpu() {
         let mut tenant = make_tenant("inferx");
         let policy = crate::node_config::InferxTenantPolicy {
@@ -2653,7 +2719,8 @@ pub fn ValidateOpenRouterListing(row: &ListedEndpoint) -> Result<()> {
     }
     match &row.pricing {
         Some(p) if IsValidPricing(p) => {}
-        Some(_) => problems.push("pricing (must be a tier object/array with string prompt+completion)".into()),
+        Some(_) => problems
+            .push("pricing (must be a tier object/array with string prompt+completion)".into()),
         None => problems.push("pricing".into()),
     }
     // supported_* are required fields; an empty list is allowed (genuinely none),
@@ -2722,13 +2789,13 @@ fn base_provider_model_entry(row: &ListedEndpoint) -> serde_json::Map<String, Va
         "max_output_length".into(),
         serde_json::json!(row.max_output_length.unwrap_or(0)),
     );
-    obj.insert(
-        "pricing".into(),
-        row.pricing.clone().unwrap_or(Value::Null),
-    );
+    obj.insert("pricing".into(), row.pricing.clone().unwrap_or(Value::Null));
     obj.insert(
         "supported_sampling_parameters".into(),
-        serde_json::json!(row.supported_sampling_parameters.clone().unwrap_or_default()),
+        serde_json::json!(row
+            .supported_sampling_parameters
+            .clone()
+            .unwrap_or_default()),
     );
     obj.insert(
         "supported_features".into(),
@@ -3084,8 +3151,7 @@ mod openrouter_tests {
 
     #[test]
     fn slug_resolution_ambiguous_fails_closed() {
-        let res =
-            ResolveSlugFromMatches("hf", vec!["a/one".into(), "a/two".into()]);
+        let res = ResolveSlugFromMatches("hf", vec!["a/one".into(), "a/two".into()]);
         assert!(res.is_err());
     }
 
@@ -3093,10 +3159,7 @@ mod openrouter_tests {
     fn slug_resolution_paid_plus_unrelated_free_fails_closed() {
         // One paid id plus an UNRELATED `:free` id (different base) must NOT
         // auto-pick the paid one — that would mis-attach. Fail closed instead.
-        let res = ResolveSlugFromMatches(
-            "hf",
-            vec!["a/one".into(), "b/two:free".into()],
-        );
+        let res = ResolveSlugFromMatches("hf", vec!["a/one".into(), "b/two:free".into()]);
         assert!(res.is_err());
     }
 
@@ -3229,16 +3292,21 @@ mod openrouter_tests {
         // Catalog membership is advisory: a slug absent from the catalog is accepted
         // (admin override) and surfaced as a warning, not rejected.
         let v = ValidateSlugInCatalog("no/such-id", "Qwen/QwQ-32B", &catalog()).unwrap();
-        assert!(v.warnings.iter().any(|w| w.contains("not an OpenRouter catalog id")));
+        assert!(v
+            .warnings
+            .iter()
+            .any(|w| w.contains("not an OpenRouter catalog id")));
     }
 
     #[test]
     fn validate_slug_accepts_canonical_slug_only_with_warning() {
         // A string that exists only as a `canonical_slug`, not as an `id`, is treated as
         // not-in-catalog: accepted with a warning rather than rejected.
-        let v =
-            ValidateSlugInCatalog("vendor/canonical-only", "vendor/model", &catalog()).unwrap();
-        assert!(v.warnings.iter().any(|w| w.contains("not an OpenRouter catalog id")));
+        let v = ValidateSlugInCatalog("vendor/canonical-only", "vendor/model", &catalog()).unwrap();
+        assert!(v
+            .warnings
+            .iter()
+            .any(|w| w.contains("not an OpenRouter catalog id")));
     }
 
     #[test]
@@ -3268,7 +3336,9 @@ mod openrouter_tests {
     fn outage_warning_still_flags_free_page() {
         // The `:free` check is pure string logic, so it survives a catalog outage.
         let warnings = outage_slug_warnings("qwen/qwq-32b:free");
-        assert!(warnings.iter().any(|w| w.contains("temporarily unreachable")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("temporarily unreachable")));
         assert!(warnings.iter().any(|w| w.contains(":free")));
     }
 
@@ -3313,7 +3383,10 @@ mod openrouter_tests {
         row.openrouter_slug = Some("qwen/qwq-32b".into());
         let entry = BuildOpenRouterModelEntry(&row);
         assert_eq!(entry["id"], serde_json::json!("qwq-32b"));
-        assert_eq!(entry["openrouter"]["slug"], serde_json::json!("qwen/qwq-32b"));
+        assert_eq!(
+            entry["openrouter"]["slug"],
+            serde_json::json!("qwen/qwq-32b")
+        );
         assert_eq!(entry["hugging_face_id"], serde_json::json!("Qwen/QwQ-32B"));
         assert!(entry["created"].as_i64().unwrap() > 0);
     }
@@ -3325,7 +3398,10 @@ mod openrouter_tests {
         let entry = BuildOpenRouterModelEntry(&row);
         assert_eq!(entry["name"], serde_json::json!("qwq-32b (InferX)"));
         // A listed row always carries openrouter.slug under the attach-or-fail model.
-        assert_eq!(entry["openrouter"]["slug"], serde_json::json!("qwen/qwq-32b"));
+        assert_eq!(
+            entry["openrouter"]["slug"],
+            serde_json::json!("qwen/qwq-32b")
+        );
     }
 
     #[test]

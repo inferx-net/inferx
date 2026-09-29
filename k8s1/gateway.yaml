@@ -58,6 +58,10 @@ spec:
             value: "3000"
           - name: PROVIDER_API_ALLOWED_TENANTS
             value: "openrouter"
+          - name: GATEWAY_REQUEST_LOG_TENANTS
+            value: ""   # Comma-separated tenant ids to debug, e.g. "tn-abc,tn-def"
+          - name: GATEWAY_REQUEST_LOG_MAX_BODY_BYTES
+            value: "65536"
           - name: EXTERNAL_CEILING_DECREASE_WAITING_THRESHOLD
             value: "10"   # Example: require waiting >= 10 before queue-only decreases
           - name: ENDPOINTS_DEFAULT_POLICY
