@@ -143,6 +143,21 @@ pub struct DispatchOutcome {
     pub permit: Option<ConcurrencyPermit>,
 }
 
+fn is_hop_by_hop_response_header(name: &reqwest::header::HeaderName) -> bool {
+    matches!(
+        name.as_str().to_ascii_lowercase().as_str(),
+        "connection"
+            | "content-length"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
 pub async fn dispatch_failover(
     mgr: &ExternalEndpointMgr,
     ext: &ExternalEndpoint,
@@ -634,7 +649,7 @@ pub async fn proxy_to_external(
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
     for (k, v) in resp.headers().iter() {
-        if k.as_str().eq_ignore_ascii_case("content-length") {
+        if is_hop_by_hop_response_header(k) {
             continue;
         }
         // reqwest (http 0.2) -> axum (http 1.x): rebuild from bytes across versions.
@@ -1252,6 +1267,32 @@ mod tests {
         (port, rx)
     }
 
+    async fn spawn_chunked_capture_server(
+        status_line: &'static str,
+        chunks: Vec<&'static str>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_full_request(&mut socket).await;
+            let head = format!(
+                "{}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n",
+                status_line,
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            for chunk in chunks {
+                let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                let _ = socket.write_all(frame.as_bytes()).await;
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            let _ = socket.flush().await;
+            let _ = tx.send(req);
+        });
+        (port, rx)
+    }
+
     async fn collect_body(resp: Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -1314,6 +1355,30 @@ mod tests {
         let resp = proxy_to_external(&test_client(), &ext.base_url, &ext.provider_api_key, "/chat/completions", b"{}".to_vec(), FAST_TIMEOUTS).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(collect_body(resp).await, "{\"error\":\"rate\"}");
+    }
+
+    #[tokio::test]
+    async fn proxy_strips_hop_by_hop_response_headers_from_chunked_upstream() {
+        let (port, _rx) =
+            spawn_chunked_capture_server("HTTP/1.1 200 OK", vec!["{\"usage\"", ":{}}"]).await;
+        let ext = test_endpoint(format!("http://127.0.0.1:{}/v1", port));
+
+        let resp = proxy_to_external(
+            &test_client(),
+            &ext.base_url,
+            &ext.provider_api_key,
+            "/chat/completions",
+            b"{}".to_vec(),
+            FAST_TIMEOUTS,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("transfer-encoding").is_none());
+        assert!(resp.headers().get("connection").is_none());
+        assert!(resp.headers().get("content-length").is_none());
+        assert_eq!(collect_body(resp).await, "{\"usage\":{}}");
     }
 
     #[tokio::test]
