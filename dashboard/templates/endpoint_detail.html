@@ -600,6 +600,9 @@
             mapTransform: function (requestMap) {
                 const nextMap = requestMap && typeof requestMap === 'object' ? requestMap : {};
                 nextMap.model = sharedEndpointSlug;
+                nextMap.stream_options = Object.assign({}, nextMap.stream_options || {}, {
+                    include_usage: true,
+                });
                 return nextMap;
             },
         };
