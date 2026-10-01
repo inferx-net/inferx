@@ -1382,13 +1382,40 @@
 
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder('utf-8');
-                const startTime = Date.now();
-                let tokenCount = 0;
+                let firstContentTime = null;
+                let lastContentTime = null;
+                let approxTokenCount = 0;
+                let completionTokenCount = null;
                 let buffer = '';
+
+                function estimateContentTokens(content) {
+                    const normalized = String(content || '').trim();
+                    if (normalized === '') {
+                        return 0;
+                    }
+                    return Math.max(1, normalized.split(/\s+/).length);
+                }
+
+                function updateTpsDisplay(isFinal) {
+                    if (!tpsDiv || firstContentTime === null) {
+                        return;
+                    }
+
+                    const now = Date.now();
+                    const endTime = lastContentTime || now;
+                    const elapsed = Math.max((endTime - firstContentTime) / 1000, 0.001);
+                    const hasUsageTokens = Number.isFinite(completionTokenCount);
+                    const tokenCount = hasUsageTokens ? completionTokenCount : approxTokenCount;
+                    const suffix = hasUsageTokens ? '' : ' approx';
+
+                    tpsDiv.textContent = 'TPS: ' + (tokenCount / elapsed).toFixed(isFinal && hasUsageTokens ? 1 : 0)
+                        + suffix + '     Tokens: ' + tokenCount + suffix;
+                }
 
                 while (true) {
                     const result = await reader.read();
                     if (result.done) {
+                        updateTpsDisplay(true);
                         break;
                     }
 
@@ -1404,21 +1431,30 @@
 
                         const jsonPart = trimmed.replace(/^data:\s*/, '');
                         if (jsonPart === '[DONE]') {
+                            updateTpsDisplay(true);
                             return;
                         }
 
                         try {
                             const parsed = JSON.parse(jsonPart);
+                            const usageCompletionTokens = parsed.usage?.completion_tokens;
+                            if (Number.isFinite(usageCompletionTokens)) {
+                                completionTokenCount = usageCompletionTokens;
+                                updateTpsDisplay(true);
+                            }
+
                             const content = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.text ?? '';
                             if (content) {
+                                const now = Date.now();
                                 notifySuccess();
                                 notifyFirstOutput();
                                 appendElementText(output, content);
-                                tokenCount += 1;
-                                const elapsed = Math.max((Date.now() - startTime) / 1000, 0.001);
-                                if (tpsDiv) {
-                                    tpsDiv.textContent = 'TPS: ' + (tokenCount / elapsed).toFixed(0) + '     Tokens: ' + tokenCount;
+                                if (firstContentTime === null) {
+                                    firstContentTime = now;
                                 }
+                                lastContentTime = now;
+                                approxTokenCount += estimateContentTokens(content);
+                                updateTpsDisplay(false);
                             }
                         } catch (error) {
                             console.warn('JSON parse error:', error, 'on line:', jsonPart);
