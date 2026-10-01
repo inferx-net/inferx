@@ -2210,6 +2210,16 @@ def is_upstream_resource_unavailable(resp, payload) -> bool:
     return any(marker in detail for marker in unavailable_markers)
 
 
+def is_upstream_resource_conflict(resp, payload) -> bool:
+    if resp is None:
+        return False
+
+    if resp.status_code == 409:
+        return True
+
+    return False
+
+
 def is_upstream_permission_denied(resp, payload) -> bool:
     if resp is None:
         return False
@@ -2306,6 +2316,79 @@ def gateway_headers(include_json: bool = False):
     if include_json:
         headers["Content-Type"] = "application/json"
     return headers
+
+
+def build_model_create_billing_context(roles, requested_tenant="", requested_namespace="", *, is_inferx_admin=False):
+    target_tenant = str(requested_tenant or "").strip()
+    target_namespace = str(requested_namespace or "").strip()
+    selection_requested_tenant = target_tenant
+    selection_requested_namespace = target_namespace
+
+    if target_tenant != "" and target_namespace == "":
+        selection_requested_tenant = ""
+        target_tenant = ""
+
+    if target_tenant == "":
+        try:
+            deploy_target = build_catalog_deploy_target_selector_context(
+                roles=roles,
+                inferx_admin=is_inferx_admin,
+            )
+            target_tenant, _ = resolve_catalog_deploy_target_selection(
+                deploy_target,
+                requested_tenant=selection_requested_tenant,
+                requested_namespace=selection_requested_namespace,
+                allow_implicit=True,
+            )
+        except Exception as e:
+            app.logger.warning("model create billing target resolution failed: %s", e)
+            target_tenant = resolve_active_tenant_name(roles)
+
+    context = {
+        "tenant": target_tenant,
+        "can_create": True,
+        "balance_cents": None,
+        "warning": "",
+        "add_credits_href": url_for("prefix.billing", tab="Billing"),
+    }
+
+    if is_inferx_admin or target_tenant == "":
+        return context
+
+    try:
+        resp = requests.get(
+            f"{apihostaddr}/tenant/{quote(target_tenant, safe='')}/billing-summary",
+            headers=gateway_headers(),
+            timeout=10,
+        )
+    except requests.exceptions.RequestException as e:
+        app.logger.warning("model create billing lookup failed for tenant=%s: %s", target_tenant, e)
+        return context
+
+    payload = response_json_or_none(resp)
+    if not resp.ok or not isinstance(payload, dict):
+        app.logger.warning(
+            "model create billing lookup returned HTTP %s for tenant=%s",
+            getattr(resp, "status_code", "unknown"),
+            target_tenant,
+        )
+        return context
+
+    try:
+        balance_cents = int(payload.get("balance_cents", 0))
+    except Exception:
+        app.logger.warning("model create billing lookup returned invalid balance for tenant=%s", target_tenant)
+        return context
+
+    context["balance_cents"] = balance_cents
+    if bool(payload.get("quota_exempt")):
+        return context
+
+    if balance_cents <= 0:
+        context["can_create"] = False
+        context["warning"] = "Payment is needed to create models. Add credits before deploying from the catalog or building from scratch."
+
+    return context
 
 
 def get_node_max_vram_mb():
@@ -12018,6 +12101,13 @@ def render_function_create_page(*, error_message="", conflict_href="", preset_va
     )
 
 
+def render_function_create_page_response(status_code=200, **kwargs):
+    page = render_function_create_page(**kwargs)
+    if isinstance(page, tuple):
+        return page
+    return page, status_code
+
+
 @prefix_bp.route("/function_create", methods=["GET"])
 @require_login
 def FunctionCreate():
@@ -12050,21 +12140,23 @@ def FunctionCreatePost():
         )
         validate_function_name_or_raise(function_name)
     except ValueError as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            400,
             error_message=str(e),
             preset_value=preset,
             target_tenant=requested_tenant,
             target_namespace=requested_namespace,
             function_name=function_name,
-        ), 400
+        )
     except Exception as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            500,
             error_message=str(e),
             preset_value=preset,
             target_tenant=requested_tenant,
             target_namespace=requested_namespace,
             function_name=function_name,
-        ), 500
+        )
 
     if not has_admin_role_for_model(roles, tenant, namespace):
         return Response("No permission", status=403)
@@ -12072,34 +12164,37 @@ def FunctionCreatePost():
     preset_option = find_function_preset_option(preset)
     if preset_option is None:
         error_message = diagnose_function_preset_unavailability(preset)
-        return render_function_create_page(
+        return render_function_create_page_response(
+            400,
             error_message=error_message,
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 400
+        )
 
     if find_function_row(tenant, namespace, function_name) is not None:
         conflict_href = dashboard_href("prefix.FunctionDetail", tenant=tenant, namespace=namespace, name=function_name)
-        return render_function_create_page(
+        return render_function_create_page_response(
+            409,
             error_message="That function name is already in use.",
             conflict_href=conflict_href,
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 409
+        )
 
     stage_file = knowledgebase_stage_file_path(tenant, namespace, function_name)
     if not stage_file.exists():
-        return render_function_create_page(
+        return render_function_create_page_response(
+            400,
             error_message="Upload a knowledge base file before creating the function.",
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 400
+        )
 
     try:
         kb_token_count = count_kb_tokens_via_gateway(
@@ -12109,37 +12204,41 @@ def FunctionCreatePost():
             model=preset_option["model_id"],
         )
     except ValueError as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            400,
             error_message=str(e),
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 400
+        )
     except KbTokenCountGatewayError as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            e.status_code,
             error_message=f"Failed to count KB tokens: {e}",
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), e.status_code
+        )
     except RuntimeError as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            502,
             error_message=f"Failed to count KB tokens: {e}",
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 502
+        )
     except Exception as e:
-        return render_function_create_page(
+        return render_function_create_page_response(
+            500,
             error_message=f"Failed to count KB tokens: {e}",
             preset_value=preset,
             target_tenant=tenant,
             target_namespace=namespace,
             function_name=function_name,
-        ), 500
+        )
 
     try:
         insert_function_row(
@@ -12154,26 +12253,61 @@ def FunctionCreatePost():
     except psycopg2.Error as e:
         if getattr(e, "pgcode", "") == "23505":
             conflict_href = dashboard_href("prefix.FunctionDetail", tenant=tenant, namespace=namespace, name=function_name)
-            return render_function_create_page(
+            return render_function_create_page_response(
+                409,
                 error_message="That function name is already in use.",
                 conflict_href=conflict_href,
                 preset_value=preset,
                 target_tenant=tenant,
                 target_namespace=namespace,
                 function_name=function_name,
-            ), 409
+            )
         return json_error(f"failed to create function row: {e}", 500)
     except Exception as e:
         return json_error(str(e), 500)
 
     try:
         entry = query_function_mapping_catalog_entry(preset_option["catalog_slug"])
-        deploy_catalog_entry_to_function_target(
+        deploy_resp = deploy_catalog_entry_to_function_target(
             entry,
             tenant=tenant,
             namespace=namespace,
             name=function_name,
         )
+        if not deploy_resp.ok:
+            deploy_payload = response_json_or_none(deploy_resp)
+            deploy_error = (deploy_resp.text or "").strip()
+            if deploy_error == "":
+                deploy_error = f"gateway returned HTTP {deploy_resp.status_code}"
+            try:
+                delete_function_dashboard_artifacts(tenant, namespace, function_name)
+            except Exception as cleanup_error:
+                app.logger.warning(
+                    "function create cleanup failed after deploy rejection tenant=%s namespace=%s name=%s: %s",
+                    tenant,
+                    namespace,
+                    function_name,
+                    cleanup_error,
+                )
+            if is_upstream_resource_conflict(deploy_resp, deploy_payload):
+                conflict_href = dashboard_href("prefix.FunctionDetail", tenant=tenant, namespace=namespace, name=function_name)
+                return render_function_create_page_response(
+                    409,
+                    error_message="That function name already exists in the gateway.",
+                    conflict_href=conflict_href,
+                    preset_value=preset,
+                    target_tenant=tenant,
+                    target_namespace=namespace,
+                    function_name=function_name,
+                )
+            return render_function_create_page_response(
+                deploy_resp.status_code,
+                error_message=deploy_error,
+                preset_value=preset,
+                target_tenant=tenant,
+                target_namespace=namespace,
+                function_name=function_name,
+            )
     except Exception as e:
         app.logger.warning(
             "function create deploy request failed tenant=%s namespace=%s name=%s: %s",
@@ -12181,6 +12315,24 @@ def FunctionCreatePost():
             namespace,
             function_name,
             e,
+        )
+        try:
+            delete_function_dashboard_artifacts(tenant, namespace, function_name)
+        except Exception as cleanup_error:
+            app.logger.warning(
+                "function create cleanup failed after deploy exception tenant=%s namespace=%s name=%s: %s",
+                tenant,
+                namespace,
+                function_name,
+                cleanup_error,
+            )
+        return render_function_create_page_response(
+            502,
+            error_message=f"Failed to deploy function: {e}",
+            preset_value=preset,
+            target_tenant=tenant,
+            target_namespace=namespace,
+            function_name=function_name,
         )
 
     return redirect(dashboard_href("prefix.FunctionDetail", tenant=tenant, namespace=namespace, name=function_name))
@@ -12437,12 +12589,24 @@ def ListFunc():
     
 
     can_manage_models = user_can_manage_models(roles)
+    model_create_billing = None
+    if can_manage_models:
+        try:
+            model_create_billing = build_model_create_billing_context(
+                roles,
+                tenant or "",
+                namespace or "",
+                is_inferx_admin=is_inferx_admin,
+            )
+        except Exception as e:
+            app.logger.warning("model create billing context failed: %s", e)
     return render_template(
         "func_list.html",
         funcs=funcs,
         summary=summary,
         can_manage_models=can_manage_models,
         is_inferx_admin=is_inferx_admin,
+        model_create_billing=model_create_billing,
     )
 
 

@@ -155,6 +155,19 @@ fn resolve_provider_api_allowed_tenants(config: &NodeConfig) -> BTreeSet<String>
         .collect()
 }
 
+fn resolve_gateway_request_log_tenants(config: &NodeConfig) -> BTreeSet<String> {
+    let values: Vec<String> = match std::env::var("GATEWAY_REQUEST_LOG_TENANTS") {
+        Ok(raw) => raw.split(',').map(str::to_owned).collect(),
+        Err(_) => config.gateway_request_log_tenants.clone(),
+    };
+
+    values
+        .into_iter()
+        .map(|tenant| tenant.trim().to_owned())
+        .filter(|tenant| !tenant.is_empty())
+        .collect()
+}
+
 fn resolve_onboard_blocked_email_domains(config: &NodeConfig) -> BTreeSet<String> {
     let values: Vec<String> = match std::env::var("ONBOARD_BLOCKED_EMAIL_DOMAINS") {
         Ok(raw) => raw.split(',').map(str::to_owned).collect(),
@@ -317,6 +330,8 @@ pub struct GatewayConfig {
     pub endpointsDefaultPolicy: EndpointGatewayPolicySpec,
     pub inferxTenantPolicy: InferxTenantPolicy,
     pub providerApiAllowedTenants: BTreeSet<String>,
+    pub gatewayRequestLogTenants: BTreeSet<String>,
+    pub gatewayRequestLogMaxBodyBytes: u64,
     // Upstream liveness deadlines for external-endpoint proxying (seconds). Global
     // defaults; there are no per-endpoint override columns in v1. No total-request
     // cap by design, so long streaming generations are never severed.
@@ -508,6 +523,9 @@ impl GatewayConfig {
         let endpointsDefaultPolicy = resolve_endpoints_default_policy(config);
         let inferxTenantPolicy = resolve_inferx_tenant_policy(config);
         let providerApiAllowedTenants = resolve_provider_api_allowed_tenants(config);
+        let gatewayRequestLogTenants = resolve_gateway_request_log_tenants(config);
+        let gatewayRequestLogMaxBodyBytes =
+            env_u64_or("GATEWAY_REQUEST_LOG_MAX_BODY_BYTES", 65536);
         let onboardBlockedEmailDomains = resolve_onboard_blocked_email_domains(config);
 
         let externalConnectTimeoutSecs = env_u64_or("EXTERNAL_CONNECT_TIMEOUT_SECS", 10);
@@ -544,6 +562,8 @@ impl GatewayConfig {
             endpointsDefaultPolicy,
             inferxTenantPolicy,
             providerApiAllowedTenants,
+            gatewayRequestLogTenants,
+            gatewayRequestLogMaxBodyBytes,
             externalConnectTimeoutSecs,
             externalResponseHeaderTimeoutSecs,
             externalIdleTimeoutSecs,
@@ -1198,6 +1218,9 @@ pub struct NodeConfig {
     #[serde(default, rename = "providerApiAllowedTenants")]
     pub providerApiAllowedTenants: Vec<String>,
 
+    #[serde(default, rename = "gatewayRequestLogTenants")]
+    pub gateway_request_log_tenants: Vec<String>,
+
     #[serde(default, rename = "onboardBlockedEmailDomains")]
     pub onboard_blocked_email_domains: Vec<String>,
 
@@ -1286,6 +1309,7 @@ mod tests {
             inferx_endpoint_func_default_policy: default_inferx_endpoint_func_default_policy(),
             inferx_tenant_policy: InferxTenantPolicy::default(),
             providerApiAllowedTenants: Vec::new(),
+            gateway_request_log_tenants: Vec::new(),
             onboard_blocked_email_domains: Vec::new(),
             agent_postturn_compaction_ratio: default_agent_postturn_compaction_ratio(),
             agent_preflight_compaction_ratio: default_agent_preflight_compaction_ratio(),

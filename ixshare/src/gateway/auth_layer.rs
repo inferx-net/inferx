@@ -289,6 +289,7 @@ pub struct AccessToken {
     pub email_verified: bool,
     pub roles: BTreeSet<String>,
     pub apiKeys: Vec<String>,
+    pub apikeyName: Option<String>,
     pub scope: String,
     pub sourceIsApikey: bool,
     pub restrictTenant: Option<String>,
@@ -320,6 +321,7 @@ impl AccessToken {
             email_verified: false,
             roles: set,
             apiKeys: apikeys,
+            apikeyName: None,
             scope: "full".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
@@ -338,6 +340,7 @@ impl AccessToken {
             email_verified: false,
             roles: BTreeSet::new(),
             apiKeys: Vec::new(),
+            apikeyName: None,
             scope: "full".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
@@ -785,6 +788,7 @@ impl TokenCache {
                 email_verified: false,
                 roles: BTreeSet::new(),
                 apiKeys: Vec::new(),
+                apikeyName: None,
                 scope: "read".to_owned(),
                 sourceIsApikey: false,
                 restrictTenant: None,
@@ -944,6 +948,7 @@ impl TokenCache {
             email_verified: base.email_verified,
             roles: filtered_roles,
             apiKeys: base.apiKeys.clone(),
+            apikeyName: Some(apikey.keyname.clone()),
             scope: normalized_scope,
             sourceIsApikey: true,
             restrictTenant: Some(restrict_tenant),
@@ -956,7 +961,10 @@ impl TokenCache {
     pub async fn GetTokenByApikey(&self, apikey: &str) -> Result<Arc<AccessToken>> {
         if GATEWAY_CONFIG.inferxAdminApikey.len() > 0 && apikey == &GATEWAY_CONFIG.inferxAdminApikey
         {
-            return Ok(Arc::new(AccessToken::InferxAdminToken()));
+            let mut token = AccessToken::InferxAdminToken();
+            token.sourceIsApikey = true;
+            token.apikeyName = Some("inferxAdminApikey".to_owned());
+            return Ok(Arc::new(token));
         }
 
         let cache_key = apikey.to_owned();
@@ -1552,6 +1560,7 @@ mod tests {
             email_verified: false,
             roles: BTreeSet::new(),
             apiKeys: Vec::new(),
+            apikeyName: Some("test-key".to_owned()),
             scope: "inference".to_owned(),
             sourceIsApikey: true,
             restrictTenant: Some(tenant.to_owned()),
@@ -1572,6 +1581,7 @@ mod tests {
             email_verified: false,
             roles,
             apiKeys: Vec::new(),
+            apikeyName: None,
             scope: "full".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
@@ -1619,6 +1629,7 @@ mod tests {
             email_verified: false,
             roles: BTreeSet::new(),
             apiKeys: Vec::new(),
+            apikeyName: None,
             scope: "read".to_owned(),
             sourceIsApikey: false,
             restrictTenant: None,
