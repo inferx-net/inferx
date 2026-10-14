@@ -91,7 +91,15 @@ async fn run_hey(
         modelalias, concurrency, duration_secs
     );
 
-    let client = Client::new();
+    let request_timeout_secs = std::env::var("IXTEST_REQUEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(120);
+    let client = Client::builder()
+        .timeout(Duration::from_secs(request_timeout_secs))
+        .build()
+        .unwrap_or_else(|e| panic!("failed to build reqwest client: {}", e));
     let stop_time = if duration_secs == 0 {
         None
     } else {
