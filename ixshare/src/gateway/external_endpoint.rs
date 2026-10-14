@@ -81,9 +81,7 @@ pub struct ReplicaConfig {
 #[serde(tag = "discovery")]
 pub enum BackendConfig {
     #[serde(rename = "explicit")]
-    Explicit {
-        replicas: Vec<ReplicaConfig>,
-    },
+    Explicit { replicas: Vec<ReplicaConfig> },
 }
 
 impl BackendConfig {
@@ -92,7 +90,9 @@ impl BackendConfig {
     }
 }
 
-pub fn resolve_replicas(ep: &ExternalEndpoint) -> std::result::Result<Vec<DiscoveredReplica>, String> {
+pub fn resolve_replicas(
+    ep: &ExternalEndpoint,
+) -> std::result::Result<Vec<DiscoveredReplica>, String> {
     if let Some(cfg) = ep.backends.as_ref().and_then(BackendConfig::from_json) {
         match cfg {
             BackendConfig::Explicit { replicas } => {
@@ -320,7 +320,12 @@ impl ExternalEndpointMgr {
     }
 
     pub fn resolved_replicas(&self, slug: &str) -> Vec<DiscoveredReplica> {
-        self.resolved_backends.read().unwrap().get(slug).cloned().unwrap_or_default()
+        self.resolved_backends
+            .read()
+            .unwrap()
+            .get(slug)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Admission gate for one upstream request to `slug`. `Some(permit)` = admitted
@@ -353,7 +358,10 @@ impl ExternalEndpointMgr {
         let cfg = ep.backends.as_ref().and_then(BackendConfig::from_json);
         if let Some(_cfg) = cfg {
             let resolved = self.resolved_backends.read().unwrap();
-            let Some(replica) = resolved.get(slug).and_then(|rs| rs.iter().find(|r| &r.id == replica_id)) else {
+            let Some(replica) = resolved
+                .get(slug)
+                .and_then(|rs| rs.iter().find(|r| &r.id == replica_id))
+            else {
                 return;
             };
             if replica.metrics_url.is_none() {
@@ -363,7 +371,12 @@ impl ExternalEndpointMgr {
             return;
         }
         let floored = c.max(1);
-        if let Some(limiter) = self.limiters.read().unwrap().get(&(slug.to_string(), replica_id.clone())) {
+        if let Some(limiter) = self
+            .limiters
+            .read()
+            .unwrap()
+            .get(&(slug.to_string(), replica_id.clone()))
+        {
             limiter.ceiling.store(floored, Ordering::SeqCst);
         }
     }
@@ -415,13 +428,22 @@ impl ExternalEndpointMgr {
             map.get(&ep.slug).cloned()
         };
         let max_changed = old.as_ref().map(|o| o.max_concurrency) != Some(ep.max_concurrency);
-        let metrics_changed = old.as_ref().map(|o| o.metrics_url.clone()) != Some(ep.metrics_url.clone());
-        let backends_changed = old.as_ref().map(|o| o.backends.clone()) != Some(ep.backends.clone());
+        let metrics_changed =
+            old.as_ref().map(|o| o.metrics_url.clone()) != Some(ep.metrics_url.clone());
+        let backends_changed =
+            old.as_ref().map(|o| o.backends.clone()) != Some(ep.backends.clone());
         let changed = max_changed || metrics_changed || backends_changed;
 
         let cfg = ep.backends.as_ref().and_then(BackendConfig::from_json);
         let has_metrics = ep.metrics_url.is_some()
-            || cfg.as_ref().map(|c| match c { BackendConfig::Explicit { replicas } => replicas.iter().any(|r| r.metrics_url.is_some()) }).unwrap_or(false);
+            || cfg
+                .as_ref()
+                .map(|c| match c {
+                    BackendConfig::Explicit { replicas } => {
+                        replicas.iter().any(|r| r.metrics_url.is_some())
+                    }
+                })
+                .unwrap_or(false);
 
         if cfg.is_some() && backends_changed {
             let resolved = match resolve_replicas(&ep) {
@@ -433,34 +455,63 @@ impl ExternalEndpointMgr {
             };
             if ep.max_concurrency >= 0 {
                 let ceiling = ep.max_concurrency as i64;
-                let new_ids: std::collections::HashSet<&ReplicaId> = resolved.iter().map(|r| &r.id).collect();
+                let new_ids: std::collections::HashSet<&ReplicaId> =
+                    resolved.iter().map(|r| &r.id).collect();
                 {
                     let mut limiters = self.limiters.write().unwrap();
                     limiters.retain(|(s, rid), l| {
-                        s != &ep.slug || l.inflight.load(Ordering::SeqCst) != 0 || new_ids.contains(rid)
+                        s != &ep.slug
+                            || l.inflight.load(Ordering::SeqCst) != 0
+                            || new_ids.contains(rid)
                     });
                     for r in &resolved {
-                        limiters.entry((ep.slug.clone(), r.id.clone()))
-                            .and_modify(|l| { l.ceiling.store(ceiling, Ordering::SeqCst); })
+                        limiters
+                            .entry((ep.slug.clone(), r.id.clone()))
+                            .and_modify(|l| {
+                                l.ceiling.store(ceiling, Ordering::SeqCst);
+                            })
                             .or_insert_with(|| Arc::new(ConcurrencyLimiter::new(ceiling)));
                     }
                 }
             }
-            self.resolved_backends.write().unwrap().insert(ep.slug.clone(), resolved);
+            self.resolved_backends
+                .write()
+                .unwrap()
+                .insert(ep.slug.clone(), resolved);
         } else if has_metrics && ep.max_concurrency >= 0 {
             let ceiling = ep.max_concurrency as i64;
             if max_changed || metrics_changed {
-                let resolved = match self.resolved_backends.read().unwrap().get(&ep.slug).cloned() {
+                let resolved = match self
+                    .resolved_backends
+                    .read()
+                    .unwrap()
+                    .get(&ep.slug)
+                    .cloned()
+                {
                     Some(r) => r,
                     None => resolve_replicas(&ep).unwrap_or_default(),
                 };
-                if self.resolved_backends.read().unwrap().get(&ep.slug).is_none() {
-                    self.resolved_backends.write().unwrap().insert(ep.slug.clone(), resolved.clone());
+                if self
+                    .resolved_backends
+                    .read()
+                    .unwrap()
+                    .get(&ep.slug)
+                    .is_none()
+                {
+                    self.resolved_backends
+                        .write()
+                        .unwrap()
+                        .insert(ep.slug.clone(), resolved.clone());
                 }
                 let mut limiters = self.limiters.write().unwrap();
                 for r in &resolved {
-                    limiters.entry((ep.slug.clone(), r.id.clone()))
-                        .and_modify(|l| { if max_changed || metrics_changed { l.ceiling.store(ceiling, Ordering::SeqCst); } })
+                    limiters
+                        .entry((ep.slug.clone(), r.id.clone()))
+                        .and_modify(|l| {
+                            if max_changed || metrics_changed {
+                                l.ceiling.store(ceiling, Ordering::SeqCst);
+                            }
+                        })
                         .or_insert_with(|| Arc::new(ConcurrencyLimiter::new(ceiling)));
                 }
             }
@@ -475,7 +526,13 @@ impl ExternalEndpointMgr {
         // Guarantee the serving path always has replicas. A no-backends,
         // no-metrics row falls through every branch above, so materialize the
         // default replica (idempotent when a branch already inserted).
-        if self.resolved_backends.read().unwrap().get(&ep.slug).is_none() {
+        if self
+            .resolved_backends
+            .read()
+            .unwrap()
+            .get(&ep.slug)
+            .is_none()
+        {
             if let Ok(resolved) = resolve_replicas(&ep) {
                 self.resolved_backends
                     .write()
@@ -499,7 +556,15 @@ impl ExternalEndpointMgr {
     ) -> Result<ExternalEndpoint> {
         let ep = self
             .sql
-            .InsertExternalEndpoint(slug, base_url, upstream_model, provider_api_key, max_concurrency, metrics_url, backends)
+            .InsertExternalEndpoint(
+                slug,
+                base_url,
+                upstream_model,
+                provider_api_key,
+                max_concurrency,
+                metrics_url,
+                backends,
+            )
             .await?;
         self.upsert_mirror(ep.clone());
         Ok(ep)
@@ -517,7 +582,15 @@ impl ExternalEndpointMgr {
     ) -> Result<ExternalEndpoint> {
         let ep = self
             .sql
-            .UpdateExternalEndpoint(slug, base_url, upstream_model, provider_api_key, max_concurrency, metrics_url, backends)
+            .UpdateExternalEndpoint(
+                slug,
+                base_url,
+                upstream_model,
+                provider_api_key,
+                max_concurrency,
+                metrics_url,
+                backends,
+            )
             .await?;
         self.upsert_mirror(ep.clone());
         Ok(ep)
@@ -549,7 +622,17 @@ impl ExternalEndpointMgr {
 }
 
 fn external_gateway_error(code: StatusCode, msg: String) -> Response {
-    Response::builder().status(code).body(Body::from(msg)).unwrap()
+    Response::builder()
+        .status(code)
+        .body(Body::from(msg))
+        .unwrap()
+}
+
+fn sanitized_upstream_error(status: StatusCode) -> Response {
+    Response::builder()
+        .status(status)
+        .body(Body::from("service failure: upstream request failed"))
+        .unwrap()
 }
 
 /// Split out so it is testable without a DB-backed mgr. `max < 0` is unlimited;
@@ -647,6 +730,21 @@ pub async fn proxy_to_external(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+
+    if !status.is_success() {
+        let upstream_body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("<failed to read upstream error body: {e}>"));
+        log::warn!(
+            "external endpoint upstream returned error status={} url={} body={}",
+            status,
+            url,
+            upstream_body
+        );
+        return Ok(sanitized_upstream_error(status));
+    }
+
     let mut builder = Response::builder().status(status);
     for (k, v) in resp.headers().iter() {
         if is_hop_by_hop_response_header(k) {
@@ -710,7 +808,9 @@ pub async fn proxy_to_external(
 /// already carries the provider's `/v1` root. So `/chat/completions` and `/completions`
 /// both survive verbatim and are simply concatenated onto `base_url`.
 pub fn external_sub_path(incoming_path: &str) -> String {
-    let remain = incoming_path.strip_prefix("/endpoints").unwrap_or(incoming_path);
+    let remain = incoming_path
+        .strip_prefix("/endpoints")
+        .unwrap_or(incoming_path);
     remain.strip_prefix("/v1").unwrap_or(remain).to_string()
 }
 
@@ -786,9 +886,13 @@ mod tests {
     #[test]
     fn published_gate_branches_on_kind() {
         // External + published → serve.
-        assert!(endpoint_published_gate(Some(&ep("m", true))).unwrap().is_ok());
+        assert!(endpoint_published_gate(Some(&ep("m", true)))
+            .unwrap()
+            .is_ok());
         // External + unpublished → reject (404 on the direct surface).
-        assert!(endpoint_published_gate(Some(&ep("m", false))).unwrap().is_err());
+        assert!(endpoint_published_gate(Some(&ep("m", false)))
+            .unwrap()
+            .is_err());
         // Not external → None → caller falls through to self-hosted func resolution.
         // This is the branch that keeps external endpoints off the func path and lets a
         // non-external slug 404 through the ordinary func lookup.
@@ -799,10 +903,7 @@ mod tests {
     fn model_entries_include_only_published() {
         let eps = vec![ep("pub-a", true), ep("unpub", false), ep("pub-b", true)];
         let entries = external_model_entries(&eps, 42);
-        let ids: Vec<&str> = entries
-            .iter()
-            .map(|e| e["id"].as_str().unwrap())
-            .collect();
+        let ids: Vec<&str> = entries.iter().map(|e| e["id"].as_str().unwrap()).collect();
         // Unpublished is omitted; published carry the slug as id and the passed `created`.
         assert_eq!(ids, vec!["pub-a", "pub-b"]);
         assert!(entries.iter().all(|e| e["created"].as_i64() == Some(42)));
@@ -857,7 +958,13 @@ mod tests {
         let _p1 = try_acquire_slot(3, "m", &default_replica_id(), &limiters);
         let _p2 = try_acquire_slot(3, "m", &default_replica_id(), &limiters);
         // Shrink while 2 are in flight: an atomic store, no remove-and-rebuild.
-        limiters.read().unwrap().get(&("m".to_string(), default_replica_id())).unwrap().ceiling.store(1, Ordering::SeqCst);
+        limiters
+            .read()
+            .unwrap()
+            .get(&("m".to_string(), default_replica_id()))
+            .unwrap()
+            .ceiling
+            .store(1, Ordering::SeqCst);
         // The next admission sees the new ceiling immediately: already over it,
         // so it is rejected outright (never transiently admits old + new).
         assert!(try_acquire_slot(3, "m", &default_replica_id(), &limiters).is_none());
@@ -868,8 +975,17 @@ mod tests {
         let limiters = empty_limiters();
 
         let _p1 = try_acquire_slot(1, "m", &default_replica_id(), &limiters);
-        assert!(try_acquire_slot(1, "m", &default_replica_id(), &limiters).is_none(), "cap 1 full");
-        limiters.read().unwrap().get(&("m".to_string(), default_replica_id())).unwrap().ceiling.store(3, Ordering::SeqCst);
+        assert!(
+            try_acquire_slot(1, "m", &default_replica_id(), &limiters).is_none(),
+            "cap 1 full"
+        );
+        limiters
+            .read()
+            .unwrap()
+            .get(&("m".to_string(), default_replica_id()))
+            .unwrap()
+            .ceiling
+            .store(3, Ordering::SeqCst);
         assert!(try_acquire_slot(1, "m", &default_replica_id(), &limiters).is_some());
         assert!(try_acquire_slot(1, "m", &default_replica_id(), &limiters).is_some());
     }
@@ -945,9 +1061,15 @@ mod tests {
         mgr.set_ceiling("m", &default_replica_id(), 4);
         let mut held = Vec::new();
         for _ in 0..4 {
-            held.push(mgr.try_acquire("m", &default_replica_id()).expect("within lowered ceiling"));
+            held.push(
+                mgr.try_acquire("m", &default_replica_id())
+                    .expect("within lowered ceiling"),
+            );
         }
-        assert!(mgr.try_acquire("m", &default_replica_id()).is_none(), "5th request rejected at 4, not N=16");
+        assert!(
+            mgr.try_acquire("m", &default_replica_id()).is_none(),
+            "5th request rejected at 4, not N=16"
+        );
     }
 
     #[tokio::test]
@@ -966,14 +1088,22 @@ mod tests {
     async fn mirror_upsert_resets_ceiling_on_metrics_url_set_or_edit() {
         let mgr = test_mgr();
         mgr.upsert_mirror(dyn_ep("m", 16, None));
-        assert_eq!(mgr.get_ceiling("m", &default_replica_id()), None, "static row: lazy, no limiter yet");
+        assert_eq!(
+            mgr.get_ceiling("m", &default_replica_id()),
+            None,
+            "static row: lazy, no limiter yet"
+        );
 
         mgr.upsert_mirror(dyn_ep("m", 16, Some("http://x/metrics")));
         assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(16));
 
         mgr.set_ceiling("m", &default_replica_id(), 3);
         mgr.upsert_mirror(dyn_ep("m", 16, Some("http://y/metrics")));
-        assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(16), "editing metrics_url resets too");
+        assert_eq!(
+            mgr.get_ceiling("m", &default_replica_id()),
+            Some(16),
+            "editing metrics_url resets too"
+        );
     }
 
     #[tokio::test]
@@ -985,14 +1115,19 @@ mod tests {
         // Admin raises N to 16; the reset must be visible to the very next read.
         mgr.upsert_mirror(dyn_ep("m", 16, Some("http://x/metrics")));
         let c = mgr.get_ceiling("m", &default_replica_id()).unwrap();
-        assert_eq!(c, 16, "must read the reset value, not a value derived from the pre-edit c=2");
+        assert_eq!(
+            c, 16,
+            "must read the reset value, not a value derived from the pre-edit c=2"
+        );
     }
 
     #[tokio::test]
     async fn tombstone_continuity_recreate_reuses_the_draining_limiter() {
         let mgr = test_mgr();
         mgr.upsert_mirror(dyn_ep("m", 2, Some("http://x/metrics")));
-        let held = mgr.try_acquire("m", &default_replica_id()).expect("admits within cap 2");
+        let held = mgr
+            .try_acquire("m", &default_replica_id())
+            .expect("admits within cap 2");
 
         // Simulate Delete: drop the row, leave the limiter tombstoned (the row-gate
         // that would otherwise refuse a rowless slug lives in dispatch, not here).
@@ -1001,7 +1136,10 @@ mod tests {
         // Recreate at the same slug with a smaller cap: the still-draining permit
         // counts against the new ceiling (never old_inflight + new_cap).
         mgr.upsert_mirror(dyn_ep("m", 1, Some("http://x/metrics")));
-        assert!(mgr.try_acquire("m", &default_replica_id()).is_none(), "1 already in flight fills cap 1");
+        assert!(
+            mgr.try_acquire("m", &default_replica_id()).is_none(),
+            "1 already in flight fills cap 1"
+        );
         drop(held);
         assert!(mgr.try_acquire("m", &default_replica_id()).is_some());
     }
@@ -1011,24 +1149,52 @@ mod tests {
         let mgr = test_mgr();
 
         mgr.upsert_mirror(dyn_ep("m", 2, Some("http://x/metrics")));
-        let held = mgr.try_acquire("m", &default_replica_id()).expect("admits within cap 2");
+        let held = mgr
+            .try_acquire("m", &default_replica_id())
+            .expect("admits within cap 2");
         mgr.map.write().unwrap().remove("m");
         mgr.sweep_limiters();
-        assert!(mgr.limiters.read().unwrap().contains_key(&("m".to_string(), default_replica_id())), "still draining: not pruned");
+        assert!(
+            mgr.limiters
+                .read()
+                .unwrap()
+                .contains_key(&("m".to_string(), default_replica_id())),
+            "still draining: not pruned"
+        );
         drop(held);
         mgr.sweep_limiters();
-        assert!(!mgr.limiters.read().unwrap().contains_key(&("m".to_string(), default_replica_id())), "drained + no row: pruned");
+        assert!(
+            !mgr.limiters
+                .read()
+                .unwrap()
+                .contains_key(&("m".to_string(), default_replica_id())),
+            "drained + no row: pruned"
+        );
 
         // Recreated as unlimited: no ceiling store, but the old limiter still
         // drains and must be swept once empty even though a row exists.
         mgr.upsert_mirror(dyn_ep("u", 2, Some("http://y/metrics")));
-        let held2 = mgr.try_acquire("u", &default_replica_id()).expect("admits within cap 2");
+        let held2 = mgr
+            .try_acquire("u", &default_replica_id())
+            .expect("admits within cap 2");
         mgr.upsert_mirror(dyn_ep("u", -1, None));
         mgr.sweep_limiters();
-        assert!(mgr.limiters.read().unwrap().contains_key(&("u".to_string(), default_replica_id())), "still draining: not pruned");
+        assert!(
+            mgr.limiters
+                .read()
+                .unwrap()
+                .contains_key(&("u".to_string(), default_replica_id())),
+            "still draining: not pruned"
+        );
         drop(held2);
         mgr.sweep_limiters();
-        assert!(!mgr.limiters.read().unwrap().contains_key(&("u".to_string(), default_replica_id())), "drained + unlimited row: pruned");
+        assert!(
+            !mgr.limiters
+                .read()
+                .unwrap()
+                .contains_key(&("u".to_string(), default_replica_id())),
+            "drained + unlimited row: pruned"
+        );
     }
 
     #[tokio::test]
@@ -1042,7 +1208,11 @@ mod tests {
         assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(16));
 
         mgr.set_ceiling("m", &default_replica_id(), pre_edit_ceiling / 2);
-        assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(16), "guard drops the write: metrics_url is cleared");
+        assert_eq!(
+            mgr.get_ceiling("m", &default_replica_id()),
+            Some(16),
+            "guard drops the write: metrics_url is cleared"
+        );
     }
 
     #[tokio::test]
@@ -1052,7 +1222,11 @@ mod tests {
         // Phase-1: max_concurrency is only the seed, not an upper bound; the
         // controller may raise the live ceiling past it.
         mgr.set_ceiling("m", &default_replica_id(), 10);
-        assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(10), "no clamp to max_concurrency=4");
+        assert_eq!(
+            mgr.get_ceiling("m", &default_replica_id()),
+            Some(10),
+            "no clamp to max_concurrency=4"
+        );
     }
 
     #[tokio::test]
@@ -1060,7 +1234,11 @@ mod tests {
         let mgr = test_mgr();
         mgr.upsert_mirror(dyn_ep("m", 4, Some("http://x/metrics")));
         mgr.set_ceiling("m", &default_replica_id(), -3);
-        assert_eq!(mgr.get_ceiling("m", &default_replica_id()), Some(1), "floors at 1 even for a negative drop");
+        assert_eq!(
+            mgr.get_ceiling("m", &default_replica_id()),
+            Some(1),
+            "floors at 1 even for a negative drop"
+        );
     }
 
     #[tokio::test]
@@ -1069,15 +1247,22 @@ mod tests {
         mgr.upsert_mirror(dyn_ep("m", 4, Some("http://x/metrics")));
         assert_eq!(mgr.get_inflight("m", &default_replica_id()), Some(0));
 
-        let p1 = mgr.try_acquire("m", &default_replica_id()).expect("within cap");
-        let p2 = mgr.try_acquire("m", &default_replica_id()).expect("within cap");
+        let p1 = mgr
+            .try_acquire("m", &default_replica_id())
+            .expect("within cap");
+        let p2 = mgr
+            .try_acquire("m", &default_replica_id())
+            .expect("within cap");
         assert_eq!(mgr.get_inflight("m", &default_replica_id()), Some(2));
 
         drop(p1);
         assert_eq!(mgr.get_inflight("m", &default_replica_id()), Some(1));
         drop(p2);
 
-        assert_eq!(mgr.get_inflight("no-such-slug", &default_replica_id()), None);
+        assert_eq!(
+            mgr.get_inflight("no-such-slug", &default_replica_id()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1156,7 +1341,10 @@ mod tests {
         );
 
         // OpenRouter surface arrives without the `/endpoints` prefix.
-        assert_eq!(external_sub_path("/v1/chat/completions"), "/chat/completions");
+        assert_eq!(
+            external_sub_path("/v1/chat/completions"),
+            "/chat/completions"
+        );
         assert_eq!(external_sub_path("/v1/completions"), "/completions");
         assert_eq!(external_sub_path("/v1/responses"), "/responses");
     }
@@ -1177,12 +1365,13 @@ mod tests {
         }
     }
 
-    // ---- proxy_to_external: outbound header hygiene + status pass-through ----
+    // ---- proxy_to_external: outbound header hygiene + sanitized error pass-through ----
     //
     // These validate the billing-critical serving contract at the proxy seam. The
     // 2xx-only *metering* decision lives in `shared_endpoint_dispatch` (it gates on
     // `response.status().is_success()`), but that gate is only meaningful if the proxy
-    // faithfully passes the provider's real status through — which is what these test.
+    // faithfully passes the provider's real status through while hiding provider error
+    // bodies from end users — which is what these test.
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1216,10 +1405,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
-            let headers_end = buf
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| p + 4);
+            let headers_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
             if let Some(hend) = headers_end {
                 let head = String::from_utf8_lossy(&buf[..hend]).to_lowercase();
                 let want_body = head
@@ -1232,7 +1418,8 @@ mod tests {
                     break;
                 }
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut tmp)).await
+            match tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut tmp))
+                .await
             {
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
@@ -1306,7 +1493,16 @@ mod tests {
         let ext = test_endpoint(format!("http://127.0.0.1:{}/v1", port));
         let body = b"{\"model\":\"u\",\"messages\":[]}".to_vec();
 
-        let resp = proxy_to_external(&test_client(), &ext.base_url, &ext.provider_api_key, "/chat/completions", body, FAST_TIMEOUTS).await.unwrap();
+        let resp = proxy_to_external(
+            &test_client(),
+            &ext.base_url,
+            &ext.provider_api_key,
+            "/chat/completions",
+            body,
+            FAST_TIMEOUTS,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "2xx must pass through");
         assert_eq!(collect_body(resp).await, "{\"usage\":{}}");
 
@@ -1319,7 +1515,10 @@ mod tests {
         );
         // proxy_to_external never receives the caller's headers, so the InferX API key
         // (ix_...) can never leak to the provider — assert it structurally.
-        assert!(!lower.contains("ix_"), "caller InferX key must never appear");
+        assert!(
+            !lower.contains("ix_"),
+            "caller InferX key must never appear"
+        );
         // Path preserved and body forwarded verbatim.
         assert!(req.starts_with("POST /v1/chat/completions"), "got: {req}");
         assert!(req.contains("\"model\":\"u\""), "body must be forwarded");
@@ -1335,7 +1534,16 @@ mod tests {
         let sub_path = external_sub_path("/endpoints/v1/completions");
         let body = b"{\"model\":\"u\",\"prompt\":\"hi\"}".to_vec();
 
-        let resp = proxy_to_external(&test_client(), &ext.base_url, &ext.provider_api_key, &sub_path, body, FAST_TIMEOUTS).await.unwrap();
+        let resp = proxy_to_external(
+            &test_client(),
+            &ext.base_url,
+            &ext.provider_api_key,
+            &sub_path,
+            body,
+            FAST_TIMEOUTS,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let req = rx.await.unwrap();
@@ -1347,14 +1555,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_passes_provider_429_through_unchanged() {
+    async fn proxy_sanitizes_provider_error_body_but_preserves_status() {
+        let provider_error = r#"{"error":{"message":"Invalid API-key provided. For details, see: https://www.alibabacloud.com/help/en/model-studio/error-code#apikey-error","id":"cfb19e1f-2e94-9969-9c3c-41c1ca09bc45","type":"invalid_request_error","code":"invalid_api_key"}}"#;
         let (port, _rx) =
-            spawn_capture_server("HTTP/1.1 429 Too Many Requests", "{\"error\":\"rate\"}").await;
+            spawn_capture_server("HTTP/1.1 429 Too Many Requests", provider_error).await;
         let ext = test_endpoint(format!("http://127.0.0.1:{}/v1", port));
 
-        let resp = proxy_to_external(&test_client(), &ext.base_url, &ext.provider_api_key, "/chat/completions", b"{}".to_vec(), FAST_TIMEOUTS).await.unwrap();
+        let resp = proxy_to_external(
+            &test_client(),
+            &ext.base_url,
+            &ext.provider_api_key,
+            "/chat/completions",
+            b"{}".to_vec(),
+            FAST_TIMEOUTS,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(collect_body(resp).await, "{\"error\":\"rate\"}");
+        let body = collect_body(resp).await;
+        assert_eq!(body, "service failure: upstream request failed");
+        assert!(!body.contains("Invalid API-key"));
+        assert!(!body.contains("alibabacloud.com"));
+        assert!(!body.contains("invalid_api_key"));
     }
 
     #[tokio::test]
@@ -1384,8 +1606,19 @@ mod tests {
     #[tokio::test]
     async fn proxy_maps_connection_refused_to_connect_error() {
         let ext = test_endpoint("http://127.0.0.1:1/v1".to_string());
-        let result = proxy_to_external(&test_client(), &ext.base_url, &ext.provider_api_key, "/chat/completions", b"{}".to_vec(), FAST_TIMEOUTS).await;
-        assert!(result.is_err(), "connect failure must be Err (safe to retry)");
+        let result = proxy_to_external(
+            &test_client(),
+            &ext.base_url,
+            &ext.provider_api_key,
+            "/chat/completions",
+            b"{}".to_vec(),
+            FAST_TIMEOUTS,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "connect failure must be Err (safe to retry)"
+        );
         let (code, _) = result.unwrap_err();
         assert_eq!(code, StatusCode::BAD_GATEWAY);
     }
@@ -1395,11 +1628,13 @@ mod tests {
     fn multi_replica_ep(slug: &str, ids: &[&str]) -> ExternalEndpoint {
         let replicas: Vec<serde_json::Value> = ids
             .iter()
-            .map(|id| serde_json::json!({
-                "base_url": format!("http://{}:8000/v1", id),
-                "metrics_url": format!("http://{}:8000/metrics", id),
-                "id": id,
-            }))
+            .map(|id| {
+                serde_json::json!({
+                    "base_url": format!("http://{}:8000/v1", id),
+                    "metrics_url": format!("http://{}:8000/metrics", id),
+                    "id": id,
+                })
+            })
             .collect();
         ExternalEndpoint {
             slug: slug.to_string(),
@@ -1420,7 +1655,10 @@ mod tests {
         let replicas = resolve_replicas(&ep).unwrap();
         let order1 = affinity_order(&replicas, "tenant1");
         let order2 = affinity_order(&replicas, "tenant1");
-        assert_eq!(order1[0].id, order2[0].id, "same tenant must get same preferred");
+        assert_eq!(
+            order1[0].id, order2[0].id,
+            "same tenant must get same preferred"
+        );
         assert_eq!(order1.len(), 3);
         assert_eq!(order2.len(), 3);
     }
@@ -1430,9 +1668,17 @@ mod tests {
         let ep = multi_replica_ep("m", &["a", "b", "c"]);
         let replicas = resolve_replicas(&ep).unwrap();
         let prefs: std::collections::BTreeSet<String> = (0..30)
-            .map(|i| affinity_order(&replicas, &format!("t{}", i))[0].id.0.clone())
+            .map(|i| {
+                affinity_order(&replicas, &format!("t{}", i))[0]
+                    .id
+                    .0
+                    .clone()
+            })
             .collect();
-        assert!(prefs.len() > 1, "different tenants should not all pin to one replica");
+        assert!(
+            prefs.len() > 1,
+            "different tenants should not all pin to one replica"
+        );
     }
 
     #[test]
@@ -1496,7 +1742,10 @@ mod tests {
         let r2 = resolve_replicas(&ep2).unwrap();
         let score2 = hrw_score("t", &r2[0].id.0);
 
-        assert_eq!(score1, score2, "changing base_url with stable id must not change score");
+        assert_eq!(
+            score1, score2,
+            "changing base_url with stable id must not change score"
+        );
     }
 
     #[test]
@@ -1539,7 +1788,10 @@ mod tests {
             backends: Some(serde_json::json!({"discovery": "explicit", "replicas": replicas})),
         };
         let result = resolve_replicas(&ep);
-        assert!(result.is_err(), "duplicate base_urls (no id) must be rejected");
+        assert!(
+            result.is_err(),
+            "duplicate base_urls (no id) must be rejected"
+        );
     }
 
     #[test]
@@ -1557,7 +1809,11 @@ mod tests {
                 remapped += 1;
             }
         }
-        assert!(remapped > 150 && remapped < 350, "adding one replica to 3 should remap ~25%, got {}/1000", remapped);
+        assert!(
+            remapped > 150 && remapped < 350,
+            "adding one replica to 3 should remap ~25%, got {}/1000",
+            remapped
+        );
     }
 
     #[test]
@@ -1575,7 +1831,11 @@ mod tests {
                 remapped += 1;
             }
         }
-        assert!(remapped > 250 && remapped < 450, "removing one replica from 3 should remap ~33%, got {}/1000", remapped);
+        assert!(
+            remapped > 250 && remapped < 450,
+            "removing one replica from 3 should remap ~33%, got {}/1000",
+            remapped
+        );
     }
 
     #[test]
@@ -1602,7 +1862,11 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_affinity_routes_same_tenant_to_same_replica() {
-        async fn spawn_multi_server(status_line: &'static str, resp_body: &'static str, count: usize) -> u16 {
+        async fn spawn_multi_server(
+            status_line: &'static str,
+            resp_body: &'static str,
+            count: usize,
+        ) -> u16 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             tokio::spawn(async move {
@@ -1648,14 +1912,28 @@ mod tests {
         let body = b"{\"model\":\"u\",\"messages\":[]}".to_vec();
 
         let outcome = dispatch_failover(
-            &mgr, &mgr.Get("m").unwrap(), &r, "tenant-x", "/chat/completions", body.clone(), FAST_TIMEOUTS,
-        ).await;
+            &mgr,
+            &mgr.Get("m").unwrap(),
+            &r,
+            "tenant-x",
+            "/chat/completions",
+            body.clone(),
+            FAST_TIMEOUTS,
+        )
+        .await;
         assert_eq!(outcome.response.status(), StatusCode::OK);
         drop(outcome.permit);
 
         let outcome2 = dispatch_failover(
-            &mgr, &mgr.Get("m").unwrap(), &r, "tenant-x", "/chat/completions", body.clone(), FAST_TIMEOUTS,
-        ).await;
+            &mgr,
+            &mgr.Get("m").unwrap(),
+            &r,
+            "tenant-x",
+            "/chat/completions",
+            body.clone(),
+            FAST_TIMEOUTS,
+        )
+        .await;
         assert_eq!(outcome2.response.status(), StatusCode::OK);
         assert_eq!(
             affinity_order(&r, "tenant-x")[0].id,
@@ -1670,9 +1948,20 @@ mod tests {
         }
 
         let outcome3 = dispatch_failover(
-            &mgr, &mgr.Get("m").unwrap(), &r, "tenant-x", "/chat/completions", body.clone(), FAST_TIMEOUTS,
-        ).await;
-        assert_eq!(outcome3.response.status(), StatusCode::OK, "overflow to second affinity replica succeeds");
+            &mgr,
+            &mgr.Get("m").unwrap(),
+            &r,
+            "tenant-x",
+            "/chat/completions",
+            body.clone(),
+            FAST_TIMEOUTS,
+        )
+        .await;
+        assert_eq!(
+            outcome3.response.status(),
+            StatusCode::OK,
+            "overflow to second affinity replica succeeds"
+        );
         drop(outcome3.permit);
         drop(fill);
     }
